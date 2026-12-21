@@ -49,14 +49,10 @@ end
 -------------------------------------------------
 -- SETTINGS
 -------------------------------------------------
--- Ball detection
-local ballOverride = ""      -- optional exact ball name (Misc tab); empty = fully automatic
-local GUESS_BALL = false     -- if no ball is found by name, guess from size / movement (off: can grab the wrong object)
-
--- Ball TP: eases YOU toward a nearby ball (subtle, speed capped)
+-- Ball TP: pulls the ball into your hand (also out of other players' hands)
 local BALLTP_ENABLED = false
-local ballTpReach = 15       -- studs
-local ballTpStrength = 25    -- 1 - 100
+local ballTpReach = 20       -- studs
+local ballTpStrength = 70    -- 1 - 100
 local BALLTP_AIR = false     -- only when the ball is in the air
 
 -- Pull Ball In: gently steers the BALL toward you
@@ -66,8 +62,9 @@ local ballPullStrength = 30  -- 1 - 100
 
 -- Arm extender (ported from Freezy Hub): stretches your arm to the ball while you hold click
 local ARM_ENABLED = false
-local armReach = 15          -- max ball distance for the stretch (studs)
-local armExtension = 0.1     -- how far the shoulder stretches
+local armReach = 25          -- how far away the ball can be and still be reached (studs)
+local armExtension = 2       -- how far the arm stretches (only when Arm Visual is on)
+local ARM_VISUAL = true      -- off: your arm stays normal, the reach still works
 
 -- Boost: launches you upward when you are airborne on top of another player
 local BOOST_ENABLED = false
@@ -95,8 +92,8 @@ local MIN_SNAP, MAX_SNAP = 0.001, 15
 local STICKY_ENABLED = false
 local stickyPull = 50          -- 0 - 100
 local stickyStickiness = 100   -- 0 - 100
-local stickyRadius = 7         -- studs
-local STICKY_LEGIT = true          -- smooth, speed-capped, aims where you're heading
+local stickyRadius = 10        -- studs
+local STICKY_LEGIT = false         -- smooth, speed-capped, aims where you're heading
 local stickyCone = 140             -- degrees in front of you that it will aim at
 
 -- Loop speed
@@ -331,18 +328,18 @@ end
 -- 3) you can click the real ball (Ball tab > Pick Ball) to lock onto it
 -------------------------------------------------
 local cachedBall = nil
-local ballGuess = false
-local ballIgnore = {}     -- lowercase names you told it to ignore (Ball tab > Ignore Object)
+local heldBallCached = nil    -- a football in ANOTHER player's hands (Ball TP can snatch it)
 
 local CATCH_PARTS = {
     "RightHand", "LeftHand", "RightLowerArm", "LeftLowerArm", "Right Arm", "Left Arm",
     "RightUpperArm", "LeftUpperArm", "HumanoidRootPart", "UpperTorso", "LowerTorso", "Torso", "Head",
 }
 
--- names that contain "ball" but are decorations or other gear, never the football
+-- names that contain "ball"/"football" but are decorations, gear or other sports, never the ball
 local BAD_WORDS = {
     "disco", "mirror", "party", "light", "lamp", "lantern", "confetti", "glitter", "decor",
     "ornament", "beach", "bowling", "basket", "tennis", "golf", "field", "goal", "stand",
+    "helmet", "jersey", "cleat", "glove", "hat", "pad", "shirt", "pants",
 }
 
 -- true when the part sits inside a character (someone is holding it)
@@ -358,10 +355,8 @@ local function hasBadWord(n)
     return false
 end
 
--- 0 = your pick, 1 = football / pigskin, 2 = plain "ball", nil = not a ball
+-- 1 = football / pigskin, 2 = plain "ball", nil = not a ball
 local function nameScore(n)
-    if ballIgnore[n] then return nil end
-    if ballOverride ~= "" and n == ballOverride:lower() then return 0 end
     if hasBadWord(n) or n:find("baseball", 1, true) then return nil end
     if n:find("football", 1, true) or n:find("pigskin", 1, true) then return 1 end
     if n:find("ball", 1, true) then return 2 end
@@ -370,7 +365,6 @@ end
 
 -- a real ball is small and loose (a clearly named football may be anchored, e.g. on a tee)
 local function plausible(obj, score)
-    if score == 0 then return true end
     local sz = obj.Size
     local m = math.max(sz.X, sz.Y, sz.Z)
     if m > 6 or m < 0.4 then return false end
@@ -378,12 +372,52 @@ local function plausible(obj, score)
     return true
 end
 
--- score for a part, or nil when it is not a usable ball
+-- a part called "Handle" inside a Tool/Model called Football
+local function toolBallHandle(obj)
+    if obj.Name:lower() ~= "handle" then return false end
+    local par = obj.Parent
+    if not par or not (par:IsA("Tool") or par:IsA("Model")) then return false end
+    local pn = par.Name:lower()
+    return not hasBadWord(pn) and (pn:find("football", 1, true) ~= nil or pn:find("pigskin", 1, true) ~= nil)
+end
+
+-- score for a loose part, or nil when it is not a usable ball
 local function ballScore(obj)
     if not obj:IsA("BasePart") then return nil end
     local score = nameScore(obj.Name:lower())
+    if not score and toolBallHandle(obj) then score = 1 end
     if not score or isHeld(obj) or not plausible(obj, score) then return nil end
     return score
+end
+
+-- the football inside another player's character (exact names only, so helmets never match)
+local function heldBallOf(char)
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("BasePart") then
+            local n = d.Name:lower()
+            if n == "football" or n == "footballmain" or n == "pigskin" or toolBallHandle(d) then
+                return d
+            end
+        end
+    end
+    return nil
+end
+
+local function nearestHeldBall(origin)
+    if not origin then return nil end
+    local best, bestD = nil, 60
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local ch = plr ~= LocalPlayer and plr.Character
+        local root = ch and ch:FindFirstChild("HumanoidRootPart")
+        if root and (root.Position - origin).Magnitude < 70 then
+            local b = heldBallOf(ch)
+            if b then
+                local d = (b.Position - origin).Magnitude
+                if d < bestD then best, bestD = b, d end
+            end
+        end
+    end
+    return best
 end
 
 local function newPicker(origin)
@@ -414,37 +448,14 @@ local function shallowScan(origin)
     return result()
 end
 
--- how likely an unnamed part is to be the ball (lower = better); only fast, small, loose parts
-local function guessScore(obj, origin)
-    if not obj:IsA("BasePart") or obj.Anchored then return nil end
-    local sz = obj.Size
-    local m = math.max(sz.X, sz.Y, sz.Z)
-    if m > 3 or m < 0.6 then return nil end
-    if isHeld(obj) then return nil end
-    local speed = obj.AssemblyLinearVelocity.Magnitude
-    if speed < 6 then return nil end
-    local d = origin and (obj.Position - origin).Magnitude or 0
-    return d - math.min(speed, 40) * 3
-end
-
 -- full-map scan, yields every few hundred parts so it never causes a hitch
 local function deepScan(origin)
     local consider, result = newPicker(origin)
-    local list = Workspace:GetDescendants()
-    local guess, guessBest = nil, math.huge
-    for i, obj in ipairs(list) do
+    for i, obj in ipairs(Workspace:GetDescendants()) do
         if i % 500 == 0 then task.wait() end
-        if obj.Parent then
-            consider(obj)
-            if GUESS_BALL then
-                local g = guessScore(obj, origin)
-                if g and g < guessBest then guess, guessBest = obj, g end
-            end
-        end
+        if obj.Parent then consider(obj) end
     end
-    local named = result()
-    if named then return named, false end
-    return guess, guess ~= nil
+    return (result())
 end
 
 task.spawn(function()
@@ -454,30 +465,21 @@ task.spawn(function()
             local hrp = getHRP()
             local origin = hrp and hrp.Position
 
-            -- drop the current ball when it is gone, held, ignored or no longer a ball
-            if cachedBall and (not cachedBall.Parent or not ballScore(cachedBall)) and not ballGuess then
-                cachedBall = nil
-            elseif cachedBall and ballGuess and (not cachedBall.Parent or isHeld(cachedBall)) then
+            if cachedBall and (not cachedBall.Parent or not ballScore(cachedBall)) then
                 cachedBall = nil
             end
 
             local found, foundScore = shallowScan(origin)
             if found then
                 -- keep the current ball unless the new one is a clearly better match
-                local keep = cachedBall and not ballGuess and cachedBall ~= found
-                    and (ballScore(cachedBall) or 99) <= foundScore
-                if not keep then
-                    cachedBall, ballGuess = found, false
-                end
-            elseif not cachedBall or ballGuess then
-                if os.clock() - lastDeep > 4 then
-                    lastDeep = os.clock()
-                    local deepFound, isGuess = deepScan(origin)
-                    if deepFound then
-                        cachedBall, ballGuess = deepFound, isGuess
-                    end
-                end
+                local keep = cachedBall and cachedBall ~= found and (ballScore(cachedBall) or 99) <= foundScore
+                if not keep then cachedBall = found end
+            elseif not cachedBall and os.clock() - lastDeep > 4 then
+                lastDeep = os.clock()
+                cachedBall = deepScan(origin)
             end
+
+            heldBallCached = nearestHeldBall(origin)
         end)
         task.wait(0.3)
     end
@@ -486,6 +488,20 @@ end)
 local function getFootball()
     if cachedBall and cachedBall.Parent then return cachedBall end
     return nil
+end
+
+-- the closest football: loose on the field, or in another player's hands
+local function getAnyBall()
+    local loose = cachedBall and cachedBall.Parent and cachedBall or nil
+    local held = heldBallCached and heldBallCached.Parent and heldBallCached or nil
+    if loose and held then
+        local hrp = getHRP()
+        if hrp and (held.Position - hrp.Position).Magnitude < (loose.Position - hrp.Position).Magnitude then
+            return held
+        end
+        return loose
+    end
+    return loose or held
 end
 
 local raycastParams = RaycastParams.new()
@@ -514,32 +530,65 @@ local function touchBall(ball)
 end
 
 -------------------------------------------------
--- BALL TP (subtle): eases YOU toward a nearby ball
--- Never teleports. Leads the ball's movement a little and is speed capped.
+-- BALL TP
+-- Any football within Reach (loose OR in another player's hands) is pulled
+-- straight into your hand. Strength = how fast it flies in.
 -------------------------------------------------
 local lastAssistTouch = 0
+local tpBall, tpSavedCollide = nil, nil
+
+local function tpRestore()
+    if tpBall and tpSavedCollide ~= nil then
+        pcall(function() tpBall.CanCollide = tpSavedCollide end)
+    end
+    tpBall, tpSavedCollide = nil, nil
+end
+
 track(RunService.Heartbeat:Connect(guarded("ballTp", function(dt)
-    if not BALLTP_ENABLED then return end
+    if not BALLTP_ENABLED then
+        if tpBall then tpRestore() end
+        return
+    end
 
-    local hrp, ball = getHRP(), getFootball()
-    if not hrp or not ball then return end
-    if BALLTP_AIR and not isBallInAir(ball) then return end
+    local char, hrp, hum = LocalPlayer.Character, getHRP(), getHumanoid()
+    if not char or not hrp or not hum or hum.Health <= 0 then tpRestore() return end
 
-    local lead = ball.AssemblyLinearVelocity * 0.12
-    local offset = (ball.Position + lead) - hrp.Position
+    local ball = getAnyBall()
+    if not ball or not ball.Parent or ball:IsDescendantOf(char) then tpRestore() return end
+
+    local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm") or hrp
+    local target = hand.Position + hrp.CFrame.LookVector * 0.6
+    local offset = target - ball.Position
     local dist = offset.Magnitude
-    if dist > ballTpReach or dist < 2.5 then return end
+    if dist > ballTpReach then tpRestore() return end
+
+    local held = isHeld(ball)
+    if BALLTP_AIR and not held and not isBallInAir(ball) then tpRestore() return end
+
+    if tpBall ~= ball then
+        tpRestore()
+        tpBall = ball
+        pcall(function() tpSavedCollide = ball.CanCollide end)
+    end
+    pcall(function()
+        ball.CanCollide = false
+        if ball.Anchored then ball.Anchored = false end
+    end)
+
+    local speed = 80 + ballTpStrength * 4           -- 84 .. 480 studs per second
+    local step = dist <= 3 and dist or math.min(dist, speed * dt)
+    local newPos = dist > 0.001 and (ball.Position + offset.Unit * step) or ball.Position
+    pcall(function()
+        ball.CFrame = CFrame.new(newPos) * (ball.CFrame - ball.CFrame.Position)
+        ball.AssemblyLinearVelocity = Vector3.zero
+        ball.AssemblyAngularVelocity = Vector3.zero
+    end)
 
     local now = os.clock()
-    if dist <= 8 and now - lastAssistTouch > 0.1 then
+    if dist <= 12 and now - lastAssistTouch > 0.05 then
         lastAssistTouch = now
         touchBall(ball)
     end
-
-    local alpha = 1 - math.exp(-(2 + ballTpStrength * 0.12) * dt)
-    local maxStep = (ballTpStrength / 100) * 40 * dt
-    local step = math.min((dist - 2.5) * alpha, maxStep)
-    hrp.CFrame = hrp.CFrame + offset.Unit * step
 end)))
 
 -------------------------------------------------
@@ -706,6 +755,7 @@ section("arm", function()
     -- arm aiming keeps working. Nothing is forced back to an old value.
     local shoulderPart = nil
     local baseC0, appliedC0 = nil, nil
+    local lastArmTouch = 0
 
     local function findShoulder(char)
         local sh = char:FindFirstChild("Right Shoulder", true) or char:FindFirstChild("RightShoulder", true)
@@ -750,12 +800,21 @@ section("arm", function()
             local direction = football.Position - hrp.Position
             local distance = direction.Magnitude
             if distance <= armReach and distance > 0.001 then
-                local localDirection = hrp.CFrame:VectorToObjectSpace(direction.Unit)
-                target = base * CFrame.new(
-                    localDirection.X * armExtension,
-                    localDirection.Y * armExtension,
-                    localDirection.Z * armExtension
-                )
+                -- the reach itself: your hands count as touching the ball from this far away
+                local now = os.clock()
+                if now - lastArmTouch > 0.05 then
+                    lastArmTouch = now
+                    touchBall(football)
+                end
+                -- the visible stretch is optional (Arm Visual)
+                if ARM_VISUAL then
+                    local localDirection = hrp.CFrame:VectorToObjectSpace(direction.Unit)
+                    target = base * CFrame.new(
+                        localDirection.X * armExtension,
+                        localDirection.Y * armExtension,
+                        localDirection.Z * armExtension
+                    )
+                end
             end
         end
 
@@ -980,12 +1039,32 @@ section("sticky", function()
     local airSince = 0
     local noiseSeed = math.random() * 100
 
+    -- other players' velocity is unreliable on your client, so measure it from their movement
+    local samples = {}
+    local function headVel(head)
+        local now = os.clock()
+        local pos = head.Position
+        local sm = samples[head]
+        if not sm then
+            samples[head] = {pos = pos, t = now, vel = Vector3.zero}
+            return Vector3.zero
+        end
+        local dtm = now - sm.t
+        if dtm > 0.008 then
+            local v = (pos - sm.pos) / dtm
+            if v.Magnitude > 400 then v = sm.vel end -- teleport
+            sm.vel = sm.vel:Lerp(v, 0.5)
+            sm.pos, sm.t = pos, now
+        end
+        return flat(sm.vel)
+    end
+
     local MAX_BELOW, MAX_ABOVE = 5, 6
     local MAX_PULL_HEIGHT = 10
-    local MAX_PULL_SPEED = 60        -- non-legit cap
+    local MAX_PULL_SPEED = 160       -- non-legit cap (rockets and fast runners)
     local MAX_HEAD_OFFSET = 0.75
     local RELEASE_COOLDOWN = 0.45
-    local ARM_WINDOW = 2.5           -- how long one jump stays armed
+    local ARM_WINDOW = 3.5           -- how long one jump stays armed
     local LATCH_GRACE = 0.12         -- landing detection grace period
 
     local function legLength(hum, hrp)
@@ -1047,7 +1126,7 @@ section("sticky", function()
         end)
 
         pullTarget = best
-        if best then targetVel = flat(best.AssemblyLinearVelocity) end
+        if best then targetVel = headVel(best) end
         return best
     end
 
@@ -1113,7 +1192,7 @@ section("sticky", function()
         t = math.max(t * (1 - 0.6 * p), 0.06)
 
         -- smoothed target velocity (replicated velocity is noisy)
-        targetVel = targetVel:Lerp(flat(head.AssemblyLinearVelocity), 0.3)
+        targetVel = targetVel:Lerp(headVel(head), 0.6)
 
         local aim = flat(head.Position) + targetVel * t
         local err = aim - flat(pos)
@@ -1137,13 +1216,13 @@ section("sticky", function()
 
             -- never faster than normal air control (plus what you already carry)
             local base = math.max(hum.WalkSpeed, 16)
-            local cap = math.max(base * (1 + 0.7 * p), cur.Magnitude)
+            local cap = math.max(base * (1 + 0.7 * p), cur.Magnitude, targetVel.Magnitude * 1.25 + 8)
             if needed.Magnitude > cap then needed = needed.Unit * cap end
 
             -- eased-in, acceleration limited (no snapping)
             local ramp = math.clamp((now - pullAt) / 0.1, 0, 1)
             local delta = needed - cur
-            local maxDv = (70 + 200 * p) * ramp * dt
+            local maxDv = (110 + 260 * p) * ramp * dt
             if delta.Magnitude > maxDv then delta = delta.Unit * maxDv end
             local nv = cur + delta
             hrp.AssemblyLinearVelocity = Vector3.new(nv.X, vel.Y, nv.Z)
@@ -1174,8 +1253,8 @@ section("sticky", function()
         -- you moved: get off
         if hum.MoveDirection.Magnitude > 0.2 then releaseStick() return end
 
-        -- slid or fell off
-        if grounded then
+        -- slid or fell off (checked against the head itself, not FloorMaterial)
+        if headUnderFeet(hum, hrp) == head then
             airSince = 0
         elseif airSince == 0 then
             airSince = now
@@ -1188,8 +1267,8 @@ section("sticky", function()
         local gap = feetY - (head.Position.Y + head.Size.Y / 2)
         if gap > 8 or gap < -4 then releaseStick() return end
 
-        local follow = flat(head.AssemblyLinearVelocity)
-        if follow.Magnitude > 120 then releaseStick() return end
+        local follow = headVel(head)
+        if follow.Magnitude > 260 then releaseStick() return end
 
         local s = math.clamp(stickyStickiness / 100, 0, 1)
         local pos = hrp.Position
@@ -1260,6 +1339,18 @@ section("sticky", function()
         if holdHead then
             updateStick(hum, hrp, dt, now, grounded)
             return
+        end
+
+        -- landing on a head works even while Roblox still reports "falling"
+        if armed and now - armedAt > 0.12 and hrp.AssemblyLinearVelocity.Y <= 1 then
+            local under = headUnderFeet(hum, hrp)
+            if under then
+                armed = false
+                pullTarget = nil
+                landedAt = 0
+                latch(under, hrp)
+                return
+            end
         end
 
         if not grounded then
@@ -1565,27 +1656,6 @@ pageSub.TextSize = 12
 pageSub.TextXAlignment = Enum.TextXAlignment.Left
 pageSub.Parent = pageHeader
 
-local searchBox = Instance.new("TextBox")
-searchBox.AnchorPoint = Vector2.new(1, 0.5)
-searchBox.Position = UDim2.new(1, 0, 0.5, 0)
-searchBox.Size = UDim2.fromOffset(150, 28)
-searchBox.BackgroundColor3 = C.row
-searchBox.PlaceholderText = "Search"
-searchBox.PlaceholderColor3 = C.sub
-searchBox.Text = ""
-searchBox.TextColor3 = C.text
-searchBox.Font = Enum.Font.GothamMedium
-searchBox.TextSize = 12
-searchBox.ClearTextOnFocus = false
-searchBox.Parent = pageHeader
-Instance.new("UICorner", searchBox).CornerRadius = UDim.new(0, 8)
-do
-local searchStroke = Instance.new("UIStroke", searchBox)
-searchStroke.Color = C.stroke
-searchStroke.Thickness = 1
-end
-
-
 local pageHolder = Instance.new("Frame")
 pageHolder.Position = UDim2.fromOffset(16, 62)
 pageHolder.Size = UDim2.new(1, -32, 1, -72)
@@ -1605,10 +1675,6 @@ end
 onAccent(function() refreshTabs() end)
 
 local function selectTab(name)
-    for _, rows in pairs(pageRows) do
-        for _, r in ipairs(rows) do r.frame.Visible = true end
-    end
-    searchBox.Text = ""
     activeTab = name
     for n, t in pairs(tabs) do
         t.page.Visible = (n == name)
@@ -1684,22 +1750,6 @@ local function createTab(name, sub)
     end)
     return page
 end
-
-searchBox:GetPropertyChangedSignal("Text"):Connect(function()
-    local t = activeTab and tabs[activeTab]
-    local rows = t and pageRows[t.page]
-    if not rows then return end
-    local q = searchBox.Text:lower()
-    for _, r in ipairs(rows) do
-        if q == "" then
-            r.frame.Visible = true
-        elseif r.header then
-            r.frame.Visible = false
-        else
-            r.frame.Visible = (r.key:find(q, 1, true) ~= nil)
-        end
-    end
-end)
 
 -------------------------------------------------
 -- UI BUILDING BLOCKS
@@ -2168,53 +2218,12 @@ P.cfg = createTab("Configs", "Save and load your settings")
 -- BALL
 local statusLabel = UI.info(P.ball, "Ball: searching", 36)
 
--- click-to-pick: lock onto the real football, or tell it to ignore something it keeps grabbing
-local pickMode = nil
-
-local function startPick(mode)
-    pickMode = mode
-    closeGui()
-    toast(mode == "ball" and "Click the real football" or "Click the object to ignore", "warn")
-end
-
-registry.ballIgnore = {
-    get = function()
-        local names = {}
-        for k in pairs(ballIgnore) do table.insert(names, k) end
-        table.sort(names)
-        return table.concat(names, ",")
-    end,
-    set = function(v)
-        for k in pairs(ballIgnore) do ballIgnore[k] = nil end
-        for name in tostring(v):gmatch("[^,]+") do ballIgnore[name] = true end
-        cachedBall = nil
-    end,
-}
-
-UI.section(P.ball, "Find The Ball")
-UI.button(P.ball, "Pick Ball", "Close the menu, then click the real football", function() startPick("ball") end, "Pick")
-UI.button(P.ball, "Ignore Object", "Click something it keeps grabbing (disco ball)", function() startPick("ignore") end, "Ignore")
-UI.button(P.ball, "Reset Picks", "Back to fully automatic", function()
-    ballOverride = ""
-    for k in pairs(ballIgnore) do ballIgnore[k] = nil end
-    if registry.ballOverride then registry.ballOverride.set("") end
-    cachedBall = nil
-    toast("Ball picks reset", "warn")
-end, "Reset")
-UI.input(P.ball, "Ball Name (optional)", ballOverride, function(text)
-    local t = (text or ""):gsub("^%s+", "")
-    t = t:gsub("%s+$", "")
-    ballOverride = t
-    cachedBall = nil
-end, "ballOverride", "auto")
-UI.toggle(P.ball, "Guess Ball If Not Found", "Guesses from size and speed - can grab the wrong object", GUESS_BALL,
-    function(s) GUESS_BALL = s end, "guessBall")
 UI.section(P.ball, "Ball TP")
-UI.toggle(P.ball, "Ball TP (Subtle)", "Eases you toward a nearby ball", BALLTP_ENABLED,
+UI.toggle(P.ball, "Ball TP", "Pulls the ball into your hand, even out of other hands", BALLTP_ENABLED,
     function(s) BALLTP_ENABLED = s end, "ballTp")
 UI.slider(P.ball, "Reach (studs)", 3, 40, ballTpReach, 0, function(v) ballTpReach = v end, "ballTpReach")
 UI.slider(P.ball, "Strength (1 - 100)", 1, 100, ballTpStrength, 0, function(v) ballTpStrength = v end, "ballTpStrength")
-UI.toggle(P.ball, "Air Balls Only", "Only assist while the ball is in the air", BALLTP_AIR,
+UI.toggle(P.ball, "Air Balls Only", "Loose balls only count while they are in the air", BALLTP_AIR,
     function(s) BALLTP_AIR = s end, "ballTpAir")
 UI.section(P.ball, "Pull Ball In")
 UI.toggle(P.ball, "Pull Ball In", "Nudges the ball toward you (needs client physics)", BALLPULL_ENABLED,
@@ -2232,8 +2241,10 @@ UI.toggle(P.reach, "Arm Extender", "Hold click / R2 to stretch your arm to the b
         ARM_ENABLED = s
         if not s then FX.resetArm() end
     end, "arm")
-UI.slider(P.reach, "Max Reach (studs)", 2, 25, armReach, 0, function(v) armReach = v end, "armReach")
-UI.slider(P.reach, "Stretch", 0.05, 2, armExtension, 2, function(v) armExtension = v end, "armExtension")
+UI.slider(P.reach, "Max Reach (studs)", 2, 60, armReach, 0, function(v) armReach = v end, "armReach")
+UI.toggle(P.reach, "Arm Visual", "Off = your arm stays normal, the reach still works", ARM_VISUAL,
+    function(s) ARM_VISUAL = s end, "armVisual")
+UI.slider(P.reach, "Stretch (visual only)", 0.05, 8, armExtension, 2, function(v) armExtension = v end, "armExtension")
 
 -- MOVEMENT
 UI.section(P.move, "Speed")
@@ -2271,7 +2282,7 @@ UI.toggle(P.sticky, "Auto Sticky", "Jump near a player to steer onto their head"
     function(s) STICKY_ENABLED = s end, "sticky")
 UI.slider(P.sticky, "Pull (0 - 100)", 0, 100, stickyPull, 0, function(v) stickyPull = v end, "stickyPull")
 UI.slider(P.sticky, "Stickiness (0 - 100)", 0, 100, stickyStickiness, 0, function(v) stickyStickiness = v end, "stickyStick")
-UI.slider(P.sticky, "Search Radius (studs)", 3, 15, stickyRadius, 0, function(v) stickyRadius = v end, "stickyRadius")
+UI.slider(P.sticky, "Search Radius (studs)", 3, 30, stickyRadius, 0, function(v) stickyRadius = v end, "stickyRadius")
 UI.section(P.sticky, "Legit")
 UI.toggle(P.sticky, "Legit Mode", "Speed and acceleration capped, no teleporting", STICKY_LEGIT,
     function(s) STICKY_LEGIT = s end, "stickyLegit")
@@ -2634,11 +2645,10 @@ task.spawn(function()
             local hrp = getHRP()
             if ball then
                 local dist = hrp and math.floor((ball.Position - hrp.Position).Magnitude) or 0
-                local where = ball.Parent and ball.Parent.Name or "?"
-                statusLabel.Text = "Ball: " .. ball.Name .. "  (in " .. where .. ")" .. (ballGuess and "  guess" or "") .. "  -  " .. dist .. " studs"
-                statusLabel.TextColor3 = ballGuess and C.warn or C.good
+                statusLabel.Text = "Ball: " .. ball.Name .. "  -  " .. dist .. " studs"
+                statusLabel.TextColor3 = C.good
             else
-                statusLabel.Text = "No loose football found. Use Pick Ball and click it."
+                statusLabel.Text = "No loose football found"
                 statusLabel.TextColor3 = C.bad
             end
 
@@ -2676,65 +2686,7 @@ end)
 -------------------------------------------------
 -- INPUT
 -------------------------------------------------
--- finds a ball-sized part near a click, so you do not need pixel-perfect aim
-local function pickTarget(pos)
-    local cam = Workspace.CurrentCamera
-    if not cam then return nil end
-    local ray = cam:ScreenPointToRay(pos.X, pos.Y)
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    local char = LocalPlayer.Character
-    params.FilterDescendantsInstances = char and {char} or {}
-    local res = Workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
-    if not res then return nil end
-
-    local hit = res.Instance
-    local hs = hit.Size
-    if math.max(hs.X, hs.Y, hs.Z) <= 6 and not isHeld(hit) then return hit end
-
-    -- the click landed on something big (ground): look for a small part right there
-    local best, bestD = nil, 5
-    local near = Workspace:GetPartBoundsInRadius(res.Position, 5)
-    for _, p in ipairs(near) do
-        local sz = p.Size
-        local m = math.max(sz.X, sz.Y, sz.Z)
-        if m <= 6 and m >= 0.4 and not p.Anchored and not isHeld(p) then
-            local d = (p.Position - res.Position).Magnitude
-            if d < bestD then best, bestD = p, d end
-        end
-    end
-    return best
-end
-
 track(UserInputService.InputBegan:Connect(function(input, gp)
-    -- click-to-pick mode
-    if pickMode and not gp and (input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch) then
-        local target = pickTarget(input.Position)
-        if not target then
-            toast("Nothing ball-sized there - try again", "bad")
-            return
-        end
-        local mode = pickMode
-        pickMode = nil
-        if mode == "ball" then
-            ballOverride = target.Name
-            if registry.ballOverride then registry.ballOverride.set(target.Name) end
-            ballIgnore[target.Name:lower()] = nil
-            cachedBall = nil
-            toast("Ball locked: " .. target.Name, "good")
-        else
-            ballIgnore[target.Name:lower()] = true
-            if ballOverride ~= "" and ballOverride:lower() == target.Name:lower() then
-                ballOverride = ""
-                if registry.ballOverride then registry.ballOverride.set("") end
-            end
-            cachedBall = nil
-            toast("Ignoring: " .. target.Name, "warn")
-        end
-        return
-    end
-
     -- menu key: Right Shift (keyboard) / D-Pad Left (controller)
     if input.KeyCode == Enum.KeyCode.RightShift or input.KeyCode == Enum.KeyCode.DPadLeft then
         if not UserInputService:GetFocusedTextBox() then
