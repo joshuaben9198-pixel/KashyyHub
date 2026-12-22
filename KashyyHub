@@ -49,16 +49,10 @@ end
 -------------------------------------------------
 -- SETTINGS
 -------------------------------------------------
--- Ball TP: pulls the ball into your hand (also out of other players' hands)
+-- Ball TP: eases the football into your hand when it is close
 local BALLTP_ENABLED = false
 local ballTpReach = 20       -- studs
-local ballTpStrength = 70    -- 1 - 100
-local BALLTP_AIR = false     -- only when the ball is in the air
-
--- Pull Ball In: gently steers the BALL toward you
-local BALLPULL_ENABLED = false
-local ballPullRange = 20     -- studs
-local ballPullStrength = 30  -- 1 - 100
+local ballTpStrength = 50    -- 1 - 100
 
 -- Arm extender (ported from Freezy Hub): stretches your arm to the ball while you hold click
 local ARM_ENABLED = false
@@ -88,13 +82,11 @@ local MIN_SMOOTHNESS, MAX_SMOOTHNESS = 0.001, 3
 local MIN_RADIUS, MAX_RADIUS = 5, 500
 local MIN_SNAP, MAX_SNAP = 0.001, 15
 
--- Auto sticky (jump onto a player's head and stay on it)
+-- Auto sticky (jump onto a player's head and ride it)
 local STICKY_ENABLED = false
 local stickyPull = 50          -- 0 - 100
-local stickyStickiness = 100   -- 0 - 100
+local stickyStickiness = 50    -- 0 - 100
 local stickyRadius = 10        -- studs
-local STICKY_LEGIT = false         -- smooth, speed-capped, aims where you're heading
-local stickyCone = 140             -- degrees in front of you that it will aim at
 
 -- Loop speed
 local SPEED_ENABLED = false
@@ -530,98 +522,6 @@ local function touchBall(ball)
 end
 
 -------------------------------------------------
--- BALL TP
--- Any football within Reach (loose OR in another player's hands) is pulled
--- straight into your hand. Strength = how fast it flies in.
--------------------------------------------------
-local lastAssistTouch = 0
-local tpBall, tpSavedCollide = nil, nil
-
-local function tpRestore()
-    if tpBall and tpSavedCollide ~= nil then
-        pcall(function() tpBall.CanCollide = tpSavedCollide end)
-    end
-    tpBall, tpSavedCollide = nil, nil
-end
-
-track(RunService.Heartbeat:Connect(guarded("ballTp", function(dt)
-    if not BALLTP_ENABLED then
-        if tpBall then tpRestore() end
-        return
-    end
-
-    local char, hrp, hum = LocalPlayer.Character, getHRP(), getHumanoid()
-    if not char or not hrp or not hum or hum.Health <= 0 then tpRestore() return end
-
-    local ball = getAnyBall()
-    if not ball or not ball.Parent or ball:IsDescendantOf(char) then tpRestore() return end
-
-    local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm") or hrp
-    local target = hand.Position + hrp.CFrame.LookVector * 0.6
-    local offset = target - ball.Position
-    local dist = offset.Magnitude
-    if dist > ballTpReach then tpRestore() return end
-
-    local held = isHeld(ball)
-    if BALLTP_AIR and not held and not isBallInAir(ball) then tpRestore() return end
-
-    if tpBall ~= ball then
-        tpRestore()
-        tpBall = ball
-        pcall(function() tpSavedCollide = ball.CanCollide end)
-    end
-    pcall(function()
-        ball.CanCollide = false
-        if ball.Anchored then ball.Anchored = false end
-    end)
-
-    local speed = 80 + ballTpStrength * 4           -- 84 .. 480 studs per second
-    local step = dist <= 3 and dist or math.min(dist, speed * dt)
-    local newPos = dist > 0.001 and (ball.Position + offset.Unit * step) or ball.Position
-    pcall(function()
-        ball.CFrame = CFrame.new(newPos) * (ball.CFrame - ball.CFrame.Position)
-        ball.AssemblyLinearVelocity = Vector3.zero
-        ball.AssemblyAngularVelocity = Vector3.zero
-    end)
-
-    local now = os.clock()
-    if dist <= 12 and now - lastAssistTouch > 0.05 then
-        lastAssistTouch = now
-        touchBall(ball)
-    end
-end)))
-
--------------------------------------------------
--- PULL BALL IN: gently steers the BALL toward you
--- (only has an effect if the game lets your client move the ball)
--------------------------------------------------
-local lastPullTouch = 0
-track(RunService.Heartbeat:Connect(guarded("ballPull", function(dt)
-    if not BALLPULL_ENABLED then return end
-
-    local hrp, ball = getHRP(), getFootball()
-    if not hrp or not ball then return end
-
-    local dist = (ball.Position - hrp.Position).Magnitude
-    if dist > ballPullRange or dist < 1.5 then return end
-
-    local now = os.clock()
-    if dist <= 8 and now - lastPullTouch > 0.1 then
-        lastPullTouch = now
-        touchBall(ball)
-    end
-
-    local s = math.clamp(ballPullStrength, 1, 100) / 100
-    local target = hrp.Position + hrp.CFrame.LookVector * 2.5 + Vector3.new(0, 1, 0)
-    local desired = (target - ball.Position) * (3 + s * 12)
-    if desired.Magnitude > 45 then desired = desired.Unit * 45 end
-
-    local alpha = 1 - math.exp(-(1 + s * 14) * dt)
-    local vel = ball.AssemblyLinearVelocity
-    ball.AssemblyLinearVelocity = vel:Lerp(desired, alpha * (0.25 + 0.75 * s))
-end)))
-
--------------------------------------------------
 -- FPS BOOST
 -------------------------------------------------
 local function fpsBoost()
@@ -737,6 +637,7 @@ FX.unhook = function() end
 FX.updateDive = function() end
 FX.resetDive = function() end
 FX.stickyLocked = function() return false end
+FX.resetBallTp = function() end
 
 -- runs a feature block; if it errors, the rest of the hub still loads and you get a warning
 local function section(name, fn)
@@ -745,6 +646,122 @@ local function section(name, fn)
         warn("[Kashyy Hub] section '" .. name .. "' failed to load: " .. tostring(err))
     end
 end
+
+-------------------------------------------------
+-- BALL TP (the Wave-style pull you were using, made gentler and less obvious)
+-- A football inside Reach is eased toward your hand: it curves in instead of homing, and the
+-- speed follows the Strength slider. A ball in another player's hands is only reached for.
+-------------------------------------------------
+section("ballTp", function()
+    local GROUP = "BallTPPull"
+    local PhysicsService = game:GetService("PhysicsService")
+    local groupReady = false
+
+    -- a collision group that doesn't collide with the map or itself, so the ball glides to you
+    local function ensureGroup()
+        if groupReady then return true end
+        local ok = pcall(function()
+            if not PhysicsService:IsCollisionGroupRegistered(GROUP) then
+                PhysicsService:RegisterCollisionGroup(GROUP)
+            end
+            PhysicsService:CollisionGroupSetCollidable(GROUP, "Default", false)
+            PhysicsService:CollisionGroupSetCollidable(GROUP, GROUP, false)
+        end)
+        groupReady = ok
+        return ok
+    end
+
+    local prepared, saved = nil, nil
+
+    local function restore()
+        if prepared and saved then
+            pcall(function()
+                if prepared.Parent then
+                    prepared.CanCollide = saved.canCollide
+                    prepared.CollisionGroup = saved.group
+                end
+            end)
+        end
+        prepared, saved = nil, nil
+    end
+    function FX.resetBallTp() restore() end
+
+    -- one-time setup per ball
+    local function prepare(ball)
+        if prepared == ball then return end
+        restore()
+        prepared = ball
+        saved = {canCollide = ball.CanCollide, group = ball.CollisionGroup}
+        boostSimRadius()
+        pcall(function() ball:SetNetworkOwner(LocalPlayer) end)
+        pcall(function()
+            ball.Anchored = false
+            ball.Massless = false
+        end)
+        if ensureGroup() then
+            pcall(function() ball.CollisionGroup = GROUP end)
+        end
+        pcall(function() ball.CanCollide = false end)
+    end
+
+    local lastTouch = 0
+    track(RunService.Heartbeat:Connect(guarded("ballTp", function(dt)
+        if not BALLTP_ENABLED then
+            if prepared then restore() end
+            return
+        end
+
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not hrp or not hum or hum.Health <= 0 then return end
+
+        local ball = getAnyBall()
+        if not ball or ball:IsDescendantOf(char) then
+            if prepared then restore() end
+            return
+        end
+
+        -- aim point: just in front of you, around hand height
+        local target = hrp.Position + hrp.CFrame.LookVector * 1.3 + Vector3.new(0, 1.1, 0)
+        local toTarget = target - ball.Position
+        local d = toTarget.Magnitude
+        if d > ballTpReach then
+            if prepared == ball then restore() end
+            return
+        end
+
+        local now = os.clock()
+        local function touch()
+            if now - lastTouch >= 0.06 then
+                lastTouch = now
+                touchBall(ball)
+            end
+        end
+
+        -- in another player's hands: just reach for it, never drag it
+        if isHeld(ball) then
+            if prepared then restore() end
+            touch()
+            return
+        end
+
+        prepare(ball)
+        if d < 0.05 then return end
+
+        local strength = math.clamp(ballTpStrength, 1, 100) / 100
+        -- slow far away, a little quicker close in; Strength scales it
+        local speed = math.clamp(8 + d * 10, 10, 50) * (0.35 + 1.1 * strength)
+        local desired = (toTarget / d) * speed
+        desired = Vector3.new(desired.X, math.clamp(desired.Y, -12, 12), desired.Z)
+
+        -- blend with the ball's own motion so it curves toward you
+        local alpha = math.clamp(dt * (8 + 16 * strength), 0.05, 0.5)
+        ball.AssemblyLinearVelocity = ball.AssemblyLinearVelocity:Lerp(desired, alpha)
+        ball.AssemblyAngularVelocity = ball.AssemblyAngularVelocity * 0.8
+        if d <= 8 then touch() end
+    end)))
+end)
 
 -------------------------------------------------
 -- ARM EXTENDER (ported from Freezy Hub)
@@ -1021,23 +1038,27 @@ end)
 
 -------------------------------------------------
 -- AUTO STICKY
--- Jump near another player: you steer onto their head, then ride it
--- until you move or jump off.
---   Pull        how hard you're steered toward the head in the air
---   Stickiness  how tightly you stay centred on the head
---   Legit Mode  human-like: short reaction delay, eased-in pull, speed and
---               acceleration capped to normal air control, only aims at
---               heads you are facing or moving toward, one target per jump,
---               tiny natural drift, and never teleports you (velocity only)
+-- Jump near a player: you are steered up onto their head and carried while you stand there.
+-- Walk, or jump, and you are off straight away. Players lying on the ground are ignored,
+-- and nothing pulls you once your feet are back on the ground.
+--   Pull        how hard you are steered toward the head in the air
+--   Stickiness  how firmly you stay with the head
 -------------------------------------------------
 section("sticky", function()
-    local armed, armedAt, pullAt, landedAt = false, 0, 0, 0
+    local armed, armedAt = false, 0
     local holdHead, holdOffset = nil, Vector3.zero
     local pullTarget, targetVel = nil, Vector3.zero
     local ignoreHead, ignoreUntil = nil, 0
     local lastJumpReq, lastRelease = 0, 0
-    local airSince = 0
-    local noiseSeed = math.random() * 100
+    local moveSince, offSince, groundSince = 0, 0, 0
+    local firstHeld = false
+
+    local MAX_BELOW, MAX_ABOVE = 5, 6
+    local MAX_PULL_HEIGHT = 10
+    local MAX_HEAD_OFFSET = 0.75
+    local RELEASE_COOLDOWN = 0.6
+    local ARM_WINDOW = 3.5
+    local MIN_HEAD_HEIGHT = 3      -- a head must be this far above the ground to count
 
     -- other players' velocity is unreliable on your client, so measure it from their movement
     local samples = {}
@@ -1059,13 +1080,25 @@ section("sticky", function()
         return flat(sm.vel)
     end
 
-    local MAX_BELOW, MAX_ABOVE = 5, 6
-    local MAX_PULL_HEIGHT = 10
-    local MAX_PULL_SPEED = 160       -- non-legit cap (rockets and fast runners)
-    local MAX_HEAD_OFFSET = 0.75
-    local RELEASE_COOLDOWN = 0.45
-    local ARM_WINDOW = 3.5           -- how long one jump stays armed
-    local LATCH_GRACE = 0.12         -- landing detection grace period
+    -- is this head up in the air (standing / jumping player) and not on the floor (tackled / diving)?
+    local elevParams = RaycastParams.new()
+    elevParams.FilterType = Enum.RaycastFilterType.Exclude
+    local elevCache = {}
+    local function elevated(head)
+        local now = os.clock()
+        local c = elevCache[head]
+        if c and now - c.t < 0.15 then return c.v end
+        local list = {}
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr.Character then table.insert(list, plr.Character) end
+        end
+        elevParams.FilterDescendantsInstances = list
+        local res = Workspace:Raycast(head.Position, Vector3.new(0, -40, 0), elevParams)
+        local groundY = res and res.Position.Y or (head.Position.Y - 40)
+        local v = (head.Position.Y + head.Size.Y / 2) - groundY >= MIN_HEAD_HEIGHT
+        elevCache[head] = {t = now, v = v}
+        return v
+    end
 
     local function legLength(hum, hrp)
         local len = hrp.Size.Y / 2 + hum.HipHeight
@@ -1086,43 +1119,37 @@ section("sticky", function()
         end
     end
 
-    -- is the point in front of where you are facing / moving?
-    local function inCone(hrp, pos)
-        if stickyCone >= 359 then return true end
-        local to = flat(pos - hrp.Position)
-        if to.Magnitude < 2.5 then return true end
-
-        local vel = flat(hrp.AssemblyLinearVelocity)
-        local facing = vel.Magnitude > 3 and vel or flat(hrp.CFrame.LookVector)
-        if facing.Magnitude < 0.01 then return true end
-
-        return facing.Unit:Dot(to.Unit) >= math.cos(math.rad(stickyCone / 2))
-    end
-
     local function validTarget(head, hrp)
         if not head or not head.Parent then return false end
         local hh = head.Parent:FindFirstChildOfClass("Humanoid")
         if not hh or hh.Health <= 0 then return false end
         local d = (flat(head.Position) - flat(hrp.Position)).Magnitude
         local dy = head.Position.Y - hrp.Position.Y
-        return d <= stickyRadius * 1.4 and dy >= -MAX_BELOW and dy <= MAX_ABOVE
+        return d <= stickyRadius * 1.4 and dy >= -MAX_BELOW and dy <= MAX_ABOVE and elevated(head)
     end
 
-    -- locks onto one head per jump so it never flips between players
+    -- one head per jump: close, up in the air, and preferably the one you are heading toward
     local function pickTarget(hrp)
-        if pullTarget and validTarget(pullTarget, hrp) then
-            return pullTarget
-        end
+        if pullTarget and validTarget(pullTarget, hrp) then return pullTarget end
 
         local now = os.clock()
-        local best, bestDist = nil, math.huge
+        local vel = flat(hrp.AssemblyLinearVelocity)
+        local facing = vel.Magnitude > 3 and vel or flat(hrp.CFrame.LookVector)
+        facing = facing.Magnitude > 0.01 and facing.Unit or Vector3.zero
+
+        local best, bestScore = nil, math.huge
         eachHead(function(head)
             if head == ignoreHead and now < ignoreUntil then return end
-            local d = (flat(head.Position) - flat(hrp.Position)).Magnitude
+            local off = flat(head.Position) - flat(hrp.Position)
+            local d = off.Magnitude
             local dy = head.Position.Y - hrp.Position.Y
             if d > stickyRadius or dy < -MAX_BELOW or dy > MAX_ABOVE then return end
-            if STICKY_LEGIT and not inCone(hrp, head.Position) then return end
-            if d < bestDist then best, bestDist = head, d end
+            if not elevated(head) then return end
+            local score = d
+            if d > 0.5 and facing.Magnitude > 0 then
+                score = d * (1.6 - 0.6 * facing:Dot(off.Unit))
+            end
+            if score < bestScore then best, bestScore = head, score end
         end)
 
         pullTarget = best
@@ -1130,30 +1157,32 @@ section("sticky", function()
         return best
     end
 
-    local function headUnderFeet(hum, hrp)
+    -- a head right under your feet (needElevated skips players lying down)
+    local function headUnderFeet(hum, hrp, needElevated)
         local feetY = hrp.Position.Y - legLength(hum, hrp)
-        local best, bestDist = nil, 3
+        local best, bestDist = nil, 2.5
         eachHead(function(head)
             local d = (flat(head.Position) - flat(hrp.Position)).Magnitude
             local gap = feetY - (head.Position.Y + head.Size.Y / 2)
-            if d <= bestDist and gap >= -1.5 and gap <= 3 then
+            if d <= bestDist and gap >= -0.8 and gap <= 2 and (not needElevated or elevated(head)) then
                 best, bestDist = head, d
             end
         end)
         return best
     end
 
-    local function clearState()
-        holdHead = nil
-        holdOffset = Vector3.zero
-        pullTarget = nil
+    local function disarm()
         armed = false
-        landedAt = 0
-        airSince = 0
+        pullTarget = nil
+        groundSince = 0
     end
 
     local function releaseStick()
-        clearState()
+        holdHead = nil
+        holdOffset = Vector3.zero
+        firstHeld = false
+        moveSince, offSince = 0, 0
+        disarm()
         lastRelease = os.clock()
     end
 
@@ -1161,7 +1190,7 @@ section("sticky", function()
         return holdHead ~= nil
     end
 
-    -- in the air: steer toward the target's head
+    -- in the air: steer toward the head
     local function updatePull(hum, hrp, dt, now)
         local p = math.clamp(stickyPull / 100, 0, 1)
         if p <= 0 then return end
@@ -1178,10 +1207,9 @@ section("sticky", function()
         local g = Workspace.Gravity
         local vy = vel.Y
 
-        -- time until you are at head height
+        -- time until you are at head height; skip heads you cannot actually reach
         local disc = vy * vy - 2 * g * dy
-        -- legit: don't magnetise toward heads you can't actually reach
-        if STICKY_LEGIT and disc < 0 and dy > 1.5 then return end
+        if disc < 0 and dy > 1.5 then return end
 
         local t
         if disc >= 0 then
@@ -1191,144 +1219,122 @@ section("sticky", function()
         end
         t = math.max(t * (1 - 0.6 * p), 0.06)
 
-        -- smoothed target velocity (replicated velocity is noisy)
         targetVel = targetVel:Lerp(headVel(head), 0.6)
-
         local aim = flat(head.Position) + targetVel * t
         local err = aim - flat(pos)
         local cur = flat(vel)
 
         local needed
         if err.Magnitude < 2.2 then
-            -- close in: match the target's motion and ease the last stretch
-            needed = targetVel + err * 6
+            needed = targetVel + err * 6          -- close in: match its motion, ease the last stretch
         else
             needed = err / t
         end
 
-        if STICKY_LEGIT then
-            -- slow organic drift so the path isn't a perfect line
-            local n = math.noise(now * 2.5, noiseSeed, 0)
-            local perp = Vector3.new(-needed.Z, 0, needed.X)
-            if perp.Magnitude > 0.01 then
-                needed = needed + perp.Unit * (n * 1.6)
-            end
+        -- never faster than normal air control, unless the target itself is fast (rockets)
+        local base = math.max(hum.WalkSpeed, 16)
+        local cap = math.max(base * (1 + 0.7 * p), cur.Magnitude, targetVel.Magnitude * 1.25 + 8)
+        if needed.Magnitude > cap then needed = needed.Unit * cap end
 
-            -- never faster than normal air control (plus what you already carry)
-            local base = math.max(hum.WalkSpeed, 16)
-            local cap = math.max(base * (1 + 0.7 * p), cur.Magnitude, targetVel.Magnitude * 1.25 + 8)
-            if needed.Magnitude > cap then needed = needed.Unit * cap end
-
-            -- eased-in, acceleration limited (no snapping)
-            local ramp = math.clamp((now - pullAt) / 0.1, 0, 1)
-            local delta = needed - cur
-            local maxDv = (110 + 260 * p) * ramp * dt
-            if delta.Magnitude > maxDv then delta = delta.Unit * maxDv end
-            local nv = cur + delta
-            hrp.AssemblyLinearVelocity = Vector3.new(nv.X, vel.Y, nv.Z)
-        else
-            if needed.Magnitude > MAX_PULL_SPEED then
-                needed = needed.Unit * MAX_PULL_SPEED
-            end
-            local blended = cur:Lerp(needed, p)
-            hrp.AssemblyLinearVelocity = Vector3.new(blended.X, vel.Y, blended.Z)
-        end
+        -- eased in and acceleration limited: no snapping
+        local ramp = math.clamp((now - armedAt - 0.03) / 0.12, 0, 1)
+        local delta = needed - cur
+        local maxDv = (110 + 260 * p) * ramp * dt
+        if delta.Magnitude > maxDv then delta = delta.Unit * maxDv end
+        local nv = cur + delta
+        hrp.AssemblyLinearVelocity = Vector3.new(nv.X, vel.Y, nv.Z)
     end
 
     local function latch(head, hrp)
         holdHead = head
-        airSince = 0
+        firstHeld = true
+        moveSince, offSince = 0, 0
+        disarm()
         local off = flat(hrp.Position - head.Position)
         holdOffset = off.Magnitude > MAX_HEAD_OFFSET and off.Unit * MAX_HEAD_OFFSET or off
     end
 
-    -- standing on the head: ride it
+    -- standing on the head: go with it, and let go the moment you move or jump
     local function updateStick(hum, hrp, dt, now, grounded)
         local head = holdHead
         if not head or not head.Parent then releaseStick() return end
-
         local hh = head.Parent:FindFirstChildOfClass("Humanoid")
         if not hh or hh.Health <= 0 then releaseStick() return end
 
-        -- you moved: get off
-        if hum.MoveDirection.Magnitude > 0.2 then releaseStick() return end
+        local s = math.clamp(stickyStickiness / 100, 0, 1)
+        if s <= 0.02 then releaseStick() return end
 
-        -- slid or fell off (checked against the head itself, not FloorMaterial)
-        if headUnderFeet(hum, hrp) == head then
-            airSince = 0
-        elseif airSince == 0 then
-            airSince = now
-        elseif now - airSince > 0.3 then
-            releaseStick()
-            return
+        -- any movement input gets you off
+        if hum.MoveDirection.Magnitude > 0.1 then
+            if moveSince == 0 then moveSince = now end
+            if now - moveSince > 0.04 then
+                ignoreHead, ignoreUntil = head, now + 1.5
+                releaseStick()
+                return
+            end
+        else
+            moveSince = 0
         end
 
-        local feetY = hrp.Position.Y - legLength(hum, hrp)
-        local gap = feetY - (head.Position.Y + head.Size.Y / 2)
-        if gap > 8 or gap < -4 then releaseStick() return end
+        -- not on the head any more (slid off / fell): let go, faster if you are on the floor
+        if headUnderFeet(hum, hrp, false) == head then
+            offSince = 0
+        else
+            if offSince == 0 then offSince = now end
+            if now - offSince > (grounded and 0.08 or 0.25) then
+                ignoreHead, ignoreUntil = head, now + 1.5
+                releaseStick()
+                return
+            end
+        end
 
         local follow = headVel(head)
         if follow.Magnitude > 260 then releaseStick() return end
 
-        local s = math.clamp(stickyStickiness / 100, 0, 1)
-        local pos = hrp.Position
-
-        if STICKY_LEGIT then
-            -- ride the head with velocity only: match its motion, ease toward its centre
-            local err = flat(head.Position) - flat(pos)
-            if err.Magnitude > 3 then releaseStick() return end
-            if err.Magnitude < 0.15 then err = Vector3.zero end -- deadzone, no jitter
-
-            local want = follow + err * (2 + 14 * s * s)
-            local mine = flat(hrp.AssemblyLinearVelocity)
-            local delta = want - mine
-            local maxDv = (80 + 200 * s) * dt
-            if delta.Magnitude > maxDv then delta = delta.Unit * maxDv end
-            local nv = mine + delta
-            hrp.AssemblyLinearVelocity = Vector3.new(nv.X, hrp.AssemblyLinearVelocity.Y, nv.Z)
-        else
-            -- hard lock
-            local alpha = 1 - (1 - s * s) ^ (dt * 60)
-
-            holdOffset = holdOffset * (1 - math.clamp(dt * 2 * s, 0, 1))
-            if holdOffset.Magnitude > MAX_HEAD_OFFSET then
-                holdOffset = holdOffset.Unit * MAX_HEAD_OFFSET
-            end
-
-            local goal = head.Position + holdOffset
-            local newPos = Vector3.new(
-                pos.X + (goal.X - pos.X) * alpha,
-                pos.Y,
-                pos.Z + (goal.Z - pos.Z) * alpha
-            )
-            hrp.CFrame = CFrame.new(newPos) * (hrp.CFrame - hrp.CFrame.Position)
-
-            local mine = hrp.AssemblyLinearVelocity
-            local matched = flat(mine):Lerp(follow, alpha)
-            hrp.AssemblyLinearVelocity = Vector3.new(matched.X, mine.Y, matched.Z)
+        -- drift toward the middle of the head, then ride it with velocity only (no teleporting)
+        holdOffset = holdOffset * (1 - math.clamp(dt * 3, 0, 1))
+        local goal = flat(head.Position) + holdOffset
+        local err = goal - flat(hrp.Position)
+        if err.Magnitude > 2.5 + follow.Magnitude * 0.08 then
+            ignoreHead, ignoreUntil = head, now + 1.5
+            releaseStick()
+            return
         end
+        if err.Magnitude < 0.12 then err = Vector3.zero end
+
+        local want = follow + err * (6 + 20 * s * s)
+        local mine = flat(hrp.AssemblyLinearVelocity)
+        if firstHeld then
+            mine = follow
+            firstHeld = false
+        end
+        local delta = want - mine
+        local maxDv = (160 + 400 * s) * dt
+        if err.Magnitude > 0.5 then maxDv = maxDv * 4 end   -- falling behind a fast head: catch up quicker
+        if delta.Magnitude > maxDv then delta = delta.Unit * maxDv end
+        local nv = mine + delta
+        hrp.AssemblyLinearVelocity = Vector3.new(nv.X, hrp.AssemblyLinearVelocity.Y, nv.Z)
     end
 
     track(UserInputService.JumpRequest:Connect(function()
         local now = os.clock()
         lastJumpReq = now
         if holdHead then
-            -- jumping off: don't get pulled straight back onto the same head
-            ignoreHead, ignoreUntil = holdHead, now + 1.0
-            holdHead = nil
-            airSince = 0
+            -- jumping off: you will not be pulled straight back onto the same head
+            ignoreHead, ignoreUntil = holdHead, now + 1.2
+            releaseStick()
         end
     end))
 
     track(RunService.Heartbeat:Connect(guarded("sticky", function(dt)
         if not STICKY_ENABLED then
-            if holdHead or armed then clearState() end
+            if holdHead or armed then releaseStick() end
             return
         end
 
         local hum, hrp = getHumanoid(), getHRP()
         if not hum or not hrp or hum.Health <= 0 then
-            clearState()
+            if holdHead or armed then releaseStick() end
             return
         end
 
@@ -1341,49 +1347,35 @@ section("sticky", function()
             return
         end
 
-        -- landing on a head works even while Roblox still reports "falling"
-        if armed and now - armedAt > 0.12 and hrp.AssemblyLinearVelocity.Y <= 1 then
-            local under = headUnderFeet(hum, hrp)
-            if under then
-                armed = false
+        if not armed then
+            -- armed only by a jump you pressed, once you are really in the air
+            if not grounded and now - lastJumpReq <= 0.6 and now - lastRelease > RELEASE_COOLDOWN then
+                armed, armedAt, groundSince = true, now, 0
                 pullTarget = nil
-                landedAt = 0
+            end
+            return
+        end
+
+        if now - armedAt > ARM_WINDOW then disarm() return end
+
+        -- feet back on the ground: this jump is over, nothing pulls you
+        if grounded then
+            if groundSince == 0 then groundSince = now end
+            if now - groundSince > 0.12 then disarm() return end
+        else
+            groundSince = 0
+        end
+
+        -- landing on top of a head
+        if now - armedAt > 0.1 and hrp.AssemblyLinearVelocity.Y <= 1 then
+            local under = headUnderFeet(hum, hrp, true)
+            if under then
                 latch(under, hrp)
                 return
             end
         end
 
-        if not grounded then
-            landedAt = 0
-            if not armed and now - lastJumpReq <= 0.6 and now - lastRelease > RELEASE_COOLDOWN then
-                armed, armedAt = true, now
-                pullTarget = nil
-                -- legit: a short human reaction delay before steering starts
-                pullAt = now + (STICKY_LEGIT and (0.03 + math.random() * 0.05) or 0)
-            end
-            if armed then
-                if now - armedAt > ARM_WINDOW then
-                    armed = false
-                    pullTarget = nil
-                elseif now >= pullAt then
-                    updatePull(hum, hrp, dt, now)
-                end
-            end
-        elseif armed then
-            -- landed: latch onto a head under your feet (short grace for floor flicker)
-            if landedAt == 0 then landedAt = now end
-            local head = headUnderFeet(hum, hrp)
-            if head then
-                armed = false
-                pullTarget = nil
-                landedAt = 0
-                latch(head, hrp)
-            elseif now - landedAt > LATCH_GRACE then
-                armed = false
-                pullTarget = nil
-                landedAt = 0
-            end
-        end
+        if not grounded then updatePull(hum, hrp, dt, now) end
     end)))
 end)
 
@@ -2219,21 +2211,10 @@ P.cfg = createTab("Configs", "Save and load your settings")
 local statusLabel = UI.info(P.ball, "Ball: searching", 36)
 
 UI.section(P.ball, "Ball TP")
-UI.toggle(P.ball, "Ball TP", "Pulls the ball into your hand, even out of other hands", BALLTP_ENABLED,
+UI.toggle(P.ball, "Ball TP", "Eases the football into your hand when it is close", BALLTP_ENABLED,
     function(s) BALLTP_ENABLED = s end, "ballTp")
 UI.slider(P.ball, "Reach (studs)", 3, 40, ballTpReach, 0, function(v) ballTpReach = v end, "ballTpReach")
 UI.slider(P.ball, "Strength (1 - 100)", 1, 100, ballTpStrength, 0, function(v) ballTpStrength = v end, "ballTpStrength")
-UI.toggle(P.ball, "Air Balls Only", "Loose balls only count while they are in the air", BALLTP_AIR,
-    function(s) BALLTP_AIR = s end, "ballTpAir")
-UI.section(P.ball, "Pull Ball In")
-UI.toggle(P.ball, "Pull Ball In", "Nudges the ball toward you (needs client physics)", BALLPULL_ENABLED,
-    function(s)
-        BALLPULL_ENABLED = s
-        if s then boostSimRadius() end
-    end, "ballPull")
-UI.slider(P.ball, "Pull Range (studs)", 3, 40, ballPullRange, 0, function(v) ballPullRange = v end, "ballPullRange")
-UI.slider(P.ball, "Pull Strength (1 - 100)", 1, 100, ballPullStrength, 0, function(v) ballPullStrength = v end, "ballPullStrength")
-
 -- REACH
 UI.section(P.reach, "Arm Extender")
 UI.toggle(P.reach, "Arm Extender", "Hold click / R2 to stretch your arm to the ball", ARM_ENABLED,
@@ -2283,11 +2264,7 @@ UI.toggle(P.sticky, "Auto Sticky", "Jump near a player to steer onto their head"
 UI.slider(P.sticky, "Pull (0 - 100)", 0, 100, stickyPull, 0, function(v) stickyPull = v end, "stickyPull")
 UI.slider(P.sticky, "Stickiness (0 - 100)", 0, 100, stickyStickiness, 0, function(v) stickyStickiness = v end, "stickyStick")
 UI.slider(P.sticky, "Search Radius (studs)", 3, 30, stickyRadius, 0, function(v) stickyRadius = v end, "stickyRadius")
-UI.section(P.sticky, "Legit")
-UI.toggle(P.sticky, "Legit Mode", "Speed and acceleration capped, no teleporting", STICKY_LEGIT,
-    function(s) STICKY_LEGIT = s end, "stickyLegit")
-UI.slider(P.sticky, "Aim Cone (degrees)", 40, 360, stickyCone, 0, function(v) stickyCone = v end, "stickyCone")
-UI.info(P.sticky, "Move or jump to get off a head. Jumping off will not pull you straight back onto the same player.", 44)
+UI.info(P.sticky, "Jump near a player to land on their head. Walk or jump and you are off straight away. Players on the ground are ignored.", 56)
 
 -- PULL VECTOR
 UI.section(P.pull, "Vector Pull")
@@ -2315,8 +2292,6 @@ UI.toggle(P.settings, "Notifications", "Pop-ups when you toggle things", NOTIFY_
     function(s) NOTIFY_ENABLED = s end, "notify")
 UI.toggle(P.settings, "On-Screen HUD", "Active features list in the corner", HUD_ENABLED,
     function(s) HUD_ENABLED = s end, "hud")
-UI.toggle(P.settings, "Show FPS And Ping", "Adds FPS and ping to the HUD", SHOW_FPS,
-    function(s) SHOW_FPS = s end, "showFps")
 UI.section(P.settings, "Utility")
 UI.toggle(P.settings, "Anti AFK", "Stops the idle kick", ANTIAFK_ENABLED,
     function(s) ANTIAFK_ENABLED = s end, "antiAfk")
@@ -2346,13 +2321,13 @@ local function unload()
     STICKY_ENABLED = false
     BOOST_ENABLED = false
     BALLTP_ENABLED = false
-    BALLPULL_ENABLED = false
     clickDown = false
     for _, c in ipairs(conns) do
         pcall(function() c:Disconnect() end)
     end
     conns = {}
     pcall(FX.resetArm)
+    pcall(FX.resetBallTp)
     pcall(FX.unhook)
     pcall(FX.resetDive)
     DIVE_ENABLED = false
@@ -2658,7 +2633,6 @@ task.spawn(function()
                 local function add(t) table.insert(lines, dot .. t) end
                 if STICKY_ENABLED then add("Auto Sticky" .. (FX.stickyLocked() and "  (locked)" or "")) end
                 if BALLTP_ENABLED then add("Ball TP") end
-                if BALLPULL_ENABLED then add("Pull Ball In") end
                 if ARM_ENABLED then add("Arm Extender") end
                 if BOOST_ENABLED then add("Boost " .. boostStrength) end
                 if DIVE_ENABLED then add("Dive Boost " .. diveStrength) end
