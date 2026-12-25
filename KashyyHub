@@ -1,6 +1,6 @@
 --[[
     Kashyy Hub - Universe Football
-    Menu: Right Shift (keyboard) / D-Pad Left (controller) / K button on the left of the screen.
+    Menu: Right Shift / K button (PC), D-Pad Left or Select (controller). Fully usable with a controller.
     No keybinds for features. Configs tab: save / load / delete settings, plus auto-load on start.
     Re-running the script unloads the old copy first, so you never get doubles.
 ]]
@@ -16,6 +16,7 @@ local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local GuiService = game:GetService("GuiService")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
@@ -1564,6 +1565,8 @@ local registry = {}
 local pageRows = {}
 local P = {}
 local tabs = {}
+local tabOrder = {}
+local focusPage
 local activeTab = nil
 local orderCounter = 0
 local menuOpen = false
@@ -1889,9 +1892,10 @@ local function createTab(name, sub)
     p.PaddingBottom = UDim.new(0, 10)
 
     pageRows[page] = {}
+    table.insert(tabOrder, name)
     tabs[name] = {btn = btn, bar = bar, label = label, page = page, sub = sub}
 
-    btn.MouseButton1Click:Connect(function() selectTab(name) end)
+    btn.Activated:Connect(function() selectTab(name) end)
     btn.MouseEnter:Connect(function()
         if activeTab ~= name then
             TweenService:Create(btn, HOVER_TWEEN, {BackgroundTransparency = 0.6}):Play()
@@ -2035,7 +2039,7 @@ function UI.toggle(page, name, desc, state, onChange, id)
             toast(name .. ": " .. (state and "ON" or "OFF"), state and "good" or "bad")
         end
     end
-    switch.MouseButton1Click:Connect(function() obj.set(not state) end)
+    switch.Activated:Connect(function() obj.set(not state) end)
 
     if id then
         registry[id] = {
@@ -2069,7 +2073,7 @@ function UI.button(page, name, desc, onRun, buttonText, id)
     run.MouseLeave:Connect(function()
         TweenService:Create(run, HOVER_TWEEN, {BackgroundTransparency = 0}):Play()
     end)
-    run.MouseButton1Click:Connect(onRun)
+    run.Activated:Connect(onRun)
 end
 
 function UI.slider(page, name, minV, maxV, default, decimals, onChange, id)
@@ -2181,6 +2185,40 @@ function UI.slider(page, name, minV, maxV, default, decimals, onChange, id)
         end
     end))
 
+    -- controller: select the slider, then D-Pad left / right changes it (hold to repeat)
+    do
+        local selected, heldDir, token = false, 0, 0
+        local step = math.max((maxV - minV) / 40, 1 / mult)
+        hit.SelectionBehaviorLeft = Enum.SelectionBehavior.Stop
+        hit.SelectionBehaviorRight = Enum.SelectionBehavior.Stop
+        valBox.Selectable = false
+        hit.SelectionGained:Connect(function() selected = true end)
+        hit.SelectionLost:Connect(function() selected, heldDir = false, 0 end)
+        track(UserInputService.InputBegan:Connect(function(input)
+            if not selected then return end
+            local dir = 0
+            if input.KeyCode == Enum.KeyCode.DPadLeft then dir = -1
+            elseif input.KeyCode == Enum.KeyCode.DPadRight then dir = 1 end
+            if dir == 0 then return end
+            heldDir = dir
+            token = token + 1
+            local my = token
+            setValue(value + dir * step)
+            task.spawn(function()
+                task.wait(0.35)
+                while alive and selected and heldDir == dir and token == my do
+                    setValue(value + dir * step)
+                    task.wait(0.06)
+                end
+            end)
+        end))
+        track(UserInputService.InputEnded:Connect(function(input)
+            if input.KeyCode == Enum.KeyCode.DPadLeft or input.KeyCode == Enum.KeyCode.DPadRight then
+                heldDir = 0
+            end
+        end))
+    end
+
     if id then
         registry[id] = {
             get = function() return value end,
@@ -2241,6 +2279,25 @@ function UI.input(page, name, default, onSet, id, placeholder)
     return box
 end
 
+-- white outline on whatever the controller has selected
+local function skinSelection(root)
+    for _, d in ipairs(root:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("TextBox")) and not d:GetAttribute("KSkin") then
+            d:SetAttribute("KSkin", true)
+            local f = Instance.new("Frame")
+            f.BackgroundTransparency = 1
+            f.BorderSizePixel = 0
+            f.Position = UDim2.fromOffset(-3, -3)
+            f.Size = UDim2.new(1, 6, 1, 6)
+            local st = Instance.new("UIStroke", f)
+            st.Color = Color3.fromRGB(255, 255, 255)
+            st.Thickness = 2
+            Instance.new("UICorner", f).CornerRadius = UDim.new(0, 10)
+            d.SelectionImageObject = f
+        end
+    end
+end
+
 -------------------------------------------------
 -- OPEN / CLOSE / MINIMIZE
 -------------------------------------------------
@@ -2253,12 +2310,19 @@ local function openGui()
     TweenService:Create(winScale, TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
         {Scale = uiScale}):Play()
     TweenService:Create(win, TweenInfo.new(0.25), {GroupTransparency = 0}):Play()
+    if UserInputService.GamepadEnabled and tostring(UserInputService.LastInputType):find("Gamepad") then
+        task.delay(0.08, function()
+            if menuOpen and focusPage then focusPage(activeTab) end
+        end)
+    end
 end
 
 local function closeGui()
     closeToken = closeToken + 1
     local my = closeToken
     menuOpen = false
+    local sel = GuiService.SelectedObject
+    if sel and sel:IsDescendantOf(mainGui) then GuiService.SelectedObject = nil end
     TweenService:Create(winScale, TweenInfo.new(0.18, Enum.EasingStyle.Sine, Enum.EasingDirection.In),
         {Scale = uiScale * 0.92}):Play()
     local t = TweenService:Create(win, TweenInfo.new(0.18), {GroupTransparency = 1})
@@ -2272,8 +2336,8 @@ local function toggleGui()
     if menuOpen then closeGui() else openGui() end
 end
 
-closeBtn.MouseButton1Click:Connect(closeGui)
-minBtn.MouseButton1Click:Connect(function()
+closeBtn.Activated:Connect(closeGui)
+minBtn.Activated:Connect(function()
     minimized = not minimized
     if minimized then
         body.Visible = false
@@ -2319,6 +2383,7 @@ openBtn.Text = "K"
 openBtn.Font = Enum.Font.GothamBold
 openBtn.TextSize = 20
 openBtn.AutoButtonColor = false
+openBtn.Selectable = false
 openBtn.Parent = overlayGui
 Instance.new("UICorner", openBtn).CornerRadius = UDim.new(1, 0)
 paint(openBtn, "TextColor3")
@@ -2352,7 +2417,7 @@ do
             pressed = false
         end
     end))
-    openBtn.MouseButton1Click:Connect(function()
+    openBtn.Activated:Connect(function()
         if moved then moved = false return end
         toggleGui()
     end)
@@ -2468,7 +2533,7 @@ UI.button(P.settings, "Rejoin Server", "Teleports you back into this server", fu
         end
     end)
 end, "Rejoin")
-UI.info(P.settings, "Menu: Right Shift or D-Pad Left. The K button on the left also opens it and can be dragged anywhere.", 40)
+UI.info(P.settings, "PC: Right Shift or the K button. Controller: D-Pad Left or Select opens it; stick or D-Pad moves, A presses, D-Pad left/right changes a slider, L1/R1 switch tabs, B closes.", 64)
 
 -------------------------------------------------
 -- UNLOAD
@@ -2730,15 +2795,17 @@ do
             btn.Parent = row
             Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
             addHover(btn, C.hover, C.off)
-            btn.MouseButton1Click:Connect(function()
+            btn.Activated:Connect(function()
                 cfgName = n
                 cfgBox.Text = n
                 loadConfig(n)
             end)
         end
+        skinSelection(listHolder)
     end
 
     refreshList()
+    skinSelection(win)
     selectTab("Ball")
 
     -- auto-load config on start (runs once everything above exists)
@@ -2820,16 +2887,57 @@ end)
 -------------------------------------------------
 -- INPUT
 -------------------------------------------------
-track(UserInputService.InputBegan:Connect(function(input, gp)
-    -- menu key: Right Shift (keyboard) / D-Pad Left (controller)
-    if input.KeyCode == Enum.KeyCode.RightShift or input.KeyCode == Enum.KeyCode.DPadLeft then
-        if not UserInputService:GetFocusedTextBox() then
-            toggleGui()
+-- controller: tab switching and focus
+focusPage = function(name)
+    local t = tabs[name]
+    if not t or not UserInputService.GamepadEnabled then return end
+    for _, d in ipairs(t.page:GetDescendants()) do
+        if d:IsA("GuiButton") and d.Selectable and d.Visible then
+            GuiService.SelectedObject = d
             return
         end
     end
+end
+
+local function cycleTab(dir)
+    local idx = 1
+    for i, n in ipairs(tabOrder) do
+        if n == activeTab then idx = i end
+    end
+    idx = ((idx - 1 + dir) % #tabOrder) + 1
+    selectTab(tabOrder[idx])
+    focusPage(tabOrder[idx])
+end
+
+track(UserInputService.InputBegan:Connect(function(input, gp)
+    local kc = input.KeyCode
+    if not UserInputService:GetFocusedTextBox() then
+        if kc == Enum.KeyCode.RightShift or kc == Enum.KeyCode.ButtonSelect then
+            toggleGui()
+            return
+        end
+        -- inside the menu the D-Pad moves the selection, so it only opens the menu from the game
+        if kc == Enum.KeyCode.DPadLeft and not menuOpen then
+            openGui()
+            return
+        end
+        if menuOpen and kc == Enum.KeyCode.ButtonB then
+            closeGui()
+            return
+        end
+        if menuOpen and (kc == Enum.KeyCode.ButtonL1 or kc == Enum.KeyCode.ButtonR1) then
+            cycleTab(kc == Enum.KeyCode.ButtonR1 and 1 or -1)
+            return
+        end
+    end
+
+    -- R2 counts even when the game already used it (controller catches are usually bound by the game)
+    if kc == Enum.KeyCode.ButtonR2 and not menuOpen then
+        clickDown = true
+        return
+    end
     if gp then return end
-    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.KeyCode == Enum.KeyCode.ButtonR2 then
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and not menuOpen then
         clickDown = true
     end
 end))
