@@ -65,13 +65,14 @@ local BALLMOD_ENABLED = false
 local throwBoost = 1.4       -- 1 - 3 (speed multiplier at release)
 local ballFloat = 40         -- 0 - 100 (% of gravity cancelled in flight)
 
--- Jump boost: a higher jump
-local JUMP_ENABLED = false
-local jumpPower = 75         -- 50 = normal
+-- Gravity: how heavy YOU are (the ball and other players are not affected)
+local GRAVITY_ENABLED = false
+local gravityPct = 55        -- % of normal gravity (lower = floaty, higher = heavy)
 
 -- Arm extender: your hands grow (invisibly) while you hold click, so catches register from far away
 local ARM_ENABLED = false
-local armReach = 20          -- how far away the ball can be and still be caught (studs)
+local armReach = 20          -- how far away the ball can be and still be pulled to your hand (studs)
+local ARM_NEED_CLICK = false -- off: works by itself inside Max Reach; on: only while you hold click / R2
 
 -- Boost: launches you upward when you are airborne on top of another player
 local BOOST_ENABLED = false
@@ -652,7 +653,7 @@ FX.resetDive = function() end
 FX.stickyLocked = function() return false end
 FX.resetBallTp = function() end
 FX.resetHitbox = function() end
-FX.resetJump = function() end
+FX.resetGravity = function() end
 FX.stickyOn = function() end
 
 -- runs a feature block; if it errors, the rest of the hub still loads and you get a warning
@@ -664,9 +665,13 @@ local function section(name, fn)
 end
 
 -------------------------------------------------
--- BALL TP (the Wave-style pull you were using, made gentler and less obvious)
--- A football inside Reach is eased toward your hand: it curves in instead of homing, and the
--- speed follows the Strength slider. A ball in another player's hands is only reached for.
+-- BALL CONTROL (Ball TP + Arm Extender + Catch Box)
+-- Only things that REPLICATE count on the server: your position, and the ball's position while you
+-- own it. So all three features work the way Ball TP does, by moving the ball to your hand.
+--   Ball TP       a ball inside Reach is eased to your hand (gentle, curves in)
+--   Arm Extender  the ball inside Max Reach is pulled to your hand fast (optionally only while you hold click)
+--   Catch Box     any part of you inside the box around the ball: it is pulled to your hand fast
+-- A ball in another player's hands is only reached for (touch events), never dragged.
 -------------------------------------------------
 section("ballTp", function()
     local GROUP = "BallTPPull"
@@ -720,9 +725,25 @@ section("ballTp", function()
         pcall(function() ball.CanCollide = false end)
     end
 
+    -- is any part of you inside the catch box around the ball?
+    local function boxHasYou(char, ball)
+        local half = math.clamp(hitboxSize, 2, 60) / 2
+        for _, name in ipairs(CATCH_PARTS) do
+            local p = char:FindFirstChild(name)
+            if p and p:IsA("BasePart") then
+                local rel = p.Position - ball.Position
+                local reach = half + math.max(p.Size.X, p.Size.Y, p.Size.Z) / 2
+                if math.abs(rel.X) <= reach and math.abs(rel.Y) <= reach and math.abs(rel.Z) <= reach then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
     local lastTouch = 0
     track(RunService.Heartbeat:Connect(guarded("ballTp", function(dt)
-        if not BALLTP_ENABLED then
+        if not (BALLTP_ENABLED or HITBOX_ENABLED or ARM_ENABLED) then
             if prepared then restore() end
             return
         end
@@ -738,20 +759,25 @@ section("ballTp", function()
             return
         end
 
-        -- aim point: just in front of you, around hand height
+        -- aim point: your right hand
         local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm")
         local target = hand and (hand.Position + hrp.CFrame.LookVector * 0.5)
             or (hrp.Position + hrp.CFrame.LookVector * 1.3 + Vector3.new(0, 1.1, 0))
         local toTarget = target - ball.Position
         local d = toTarget.Magnitude
-        if d > ballTpReach then
+
+        -- who is asking for the ball?
+        local snap = (ARM_ENABLED and (clickDown or not ARM_NEED_CLICK) and d <= armReach)
+            or (HITBOX_ENABLED and boxHasYou(char, ball))
+        local ease = BALLTP_ENABLED and d <= ballTpReach
+        if not snap and not ease then
             if prepared == ball then restore() end
             return
         end
 
         local now = os.clock()
         local function touch()
-            if now - lastTouch >= 0.06 then
+            if now - lastTouch >= 0.05 then
                 lastTouch = now
                 touchBall(ball)
             end
@@ -775,13 +801,19 @@ section("ballTp", function()
             return
         end
 
+        if snap then
+            -- Arm Extender / Catch Box: straight at your hand, fast
+            ball.AssemblyLinearVelocity = (toTarget / d) * math.clamp(60 + d * 20, 60, 220)
+            ball.AssemblyAngularVelocity = Vector3.zero
+            if d <= 12 then touch() end
+            return
+        end
+
+        -- Ball TP: gentle, curves in instead of homing
         local strength = math.clamp(ballTpStrength, 1, 100) / 100
-        -- slow far away, a little quicker close in; Strength scales it
         local speed = math.clamp(10 + d * 12, 12, 70) * (0.35 + 1.1 * strength)
         local desired = (toTarget / d) * speed
         desired = Vector3.new(desired.X, math.clamp(desired.Y, -12, 12), desired.Z)
-
-        -- blend with the ball's own motion so it curves toward you
         local alpha = math.clamp(dt * (8 + 16 * strength), 0.05, 0.5)
         ball.AssemblyLinearVelocity = ball.AssemblyLinearVelocity:Lerp(desired, alpha)
         ball.AssemblyAngularVelocity = ball.AssemblyAngularVelocity * 0.8
@@ -790,14 +822,11 @@ section("ballTp", function()
 end)
 
 -------------------------------------------------
--- BALL HITBOX (catch box)
--- A box around the loose football. The box is drawn so you can see it, and the moment any of your
--- hands, arms or body is inside it the game is told you touched the ball. The ball itself is never
--- resized, so it looks and moves normally.
+-- BALL HITBOX (catch box): draws the box around the loose football.
+-- The catching itself happens in Ball Control above (a part of you inside the box pulls the ball in).
 -------------------------------------------------
 section("ballHitbox", function()
     local boxPart, selBox = nil, nil
-    local lastTouch = 0
 
     local function destroyBox()
         if selBox then pcall(function() selBox:Destroy() end) selBox = nil end
@@ -852,23 +881,6 @@ section("ballHitbox", function()
         boxPart.CFrame = CFrame.new(ball.Position)
         showBox(HITBOX_SHOW)
 
-        -- any catch part of yours inside the box counts as touching the ball
-        local now = os.clock()
-        if now - lastTouch < 0.05 then return end
-        local half = edge / 2
-        for _, name in ipairs(CATCH_PARTS) do
-            local p = char:FindFirstChild(name)
-            if p and p:IsA("BasePart") then
-                local rel = p.Position - ball.Position
-                local ph = math.max(p.Size.X, p.Size.Y, p.Size.Z) / 2
-                local reach = half + ph
-                if math.abs(rel.X) <= reach and math.abs(rel.Y) <= reach and math.abs(rel.Z) <= reach then
-                    lastTouch = now
-                    touchBall(ball)
-                    break
-                end
-            end
-        end
     end)))
 end)
 
@@ -955,110 +967,52 @@ section("ballMod", function()
 end)
 
 -------------------------------------------------
--- JUMP BOOST
--- Holds your jump power at the slider value while it is on, and puts the original back when off.
+-- GRAVITY
+-- A steady force on YOUR character, so only you get lighter or heavier. The ball and other players
+-- keep normal gravity. Under 100% = floaty, higher jumps and slower falls. Over 100% = heavy,
+-- shorter jumps and fast falls. The force follows your mass, so it stays right if you pick things up.
 -------------------------------------------------
-section("jump", function()
-    local savedJump, savedUse = nil, nil
+section("gravity", function()
+    local attach, force = nil, nil
 
-    local function restore()
-        local hum = getHumanoid()
-        if hum and savedJump then
-            pcall(function()
-                hum.UseJumpPower = savedUse
-                hum.JumpPower = savedJump
-            end)
-        end
-        savedJump, savedUse = nil, nil
+    local function destroy()
+        if force then pcall(function() force:Destroy() end) force = nil end
+        if attach then pcall(function() attach:Destroy() end) attach = nil end
     end
-    function FX.resetJump() restore() end
+    function FX.resetGravity()
+        if force then force.Enabled = false end
+    end
 
-    track(RunService.Heartbeat:Connect(guarded("jump", function()
-        if not JUMP_ENABLED then
-            if savedJump then restore() end
+    local function build(hrp)
+        destroy()
+        attach = Instance.new("Attachment")
+        attach.Name = "KashyyGravityAttachment"
+        attach.Parent = hrp
+        force = Instance.new("VectorForce")
+        force.Name = "KashyyGravity"
+        force.Attachment0 = attach
+        force.RelativeTo = Enum.ActuatorRelativeTo.World
+        force.ApplyAtCenterOfMass = true
+        force.Force = Vector3.zero
+        force.Enabled = false
+        force.Parent = hrp
+    end
+
+    track(RunService.Heartbeat:Connect(guarded("gravity", function()
+        local hrp = getHRP()
+        if not GRAVITY_ENABLED or not hrp then
+            if force then force.Enabled = false end
             return
         end
-        local hum = getHumanoid()
-        if not hum then return end
-        if savedJump == nil then savedJump, savedUse = hum.JumpPower, hum.UseJumpPower end
-        if not hum.UseJumpPower then hum.UseJumpPower = true end
-        if hum.JumpPower ~= jumpPower then hum.JumpPower = jumpPower end
+        if not force or force.Parent ~= hrp then build(hrp) end
+
+        -- positive = lighter (pushes up), negative = heavier (pushes down)
+        local lift = 1 - math.clamp(gravityPct, 10, 200) / 100
+        force.Force = Vector3.new(0, hrp.AssemblyMass * Workspace.Gravity * lift, 0)
+        force.Enabled = true
     end)))
 
-    track(LocalPlayer.CharacterAdded:Connect(function() savedJump, savedUse = nil, nil end))
-end)
-
--------------------------------------------------
--- ARM EXTENDER
--- Hold click with the ball inside Reach: your hands (and arms on R6) grow so the game sees them
--- touching the ball from far away, and they are hidden while grown. Sizes are restored the moment
--- you let go, the ball is out of reach, or you turn it off.
--------------------------------------------------
-section("arm", function()
-    local HAND_NAMES = {"RightHand", "LeftHand", "Right Arm", "Left Arm"}
-    local saved = {}
-    local lastTouch = 0
-
-    local function restoreAll()
-        for part, o in pairs(saved) do
-            if part.Parent then
-                pcall(function()
-                    part.Size = o.size
-                    part.Massless = o.massless
-                    part.CanCollide = o.canCollide
-                    part.LocalTransparencyModifier = o.ltm
-                end)
-            end
-        end
-        saved = {}
-    end
-    function FX.resetArm() restoreAll() end
-
-    local function grow(part, edge)
-        local o = saved[part]
-        if not o then
-            o = {size = part.Size, massless = part.Massless, canCollide = part.CanCollide,
-                ltm = part.LocalTransparencyModifier}
-            saved[part] = o
-        end
-        part.Massless = true
-        part.CanCollide = false
-        part.Size = Vector3.new(edge, edge, edge)
-        part.LocalTransparencyModifier = 1
-    end
-
-    -- Stepped runs before physics, so the bigger hands are used for this frame's touches
-    track(RunService.Stepped:Connect(guarded("arm", function()
-        local char = LocalPlayer.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        local ball = ARM_ENABLED and clickDown and getAnyBall() or nil
-
-        if not char or not hrp or not ball or ball:IsDescendantOf(char) then
-            if next(saved) then restoreAll() end
-            return
-        end
-
-        local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm") or hrp
-        local d = (ball.Position - hand.Position).Magnitude
-        if d > armReach then
-            if next(saved) then restoreAll() end
-            return
-        end
-
-        local edge = math.clamp(d * 2 + 2, 4, armReach * 2 + 2)
-        for _, name in ipairs(HAND_NAMES) do
-            local part = char:FindFirstChild(name)
-            if part and part:IsA("BasePart") then grow(part, edge) end
-        end
-
-        local now = os.clock()
-        if now - lastTouch > 0.05 then
-            lastTouch = now
-            touchBall(ball)
-        end
-    end)))
-
-    track(LocalPlayer.CharacterRemoving:Connect(function() saved = {} end))
+    track(LocalPlayer.CharacterAdded:Connect(destroy))
 end)
 
 -------------------------------------------------
@@ -2722,7 +2676,7 @@ UI.section(P.ball, "Ball TP")
 UI.toggle(P.ball, "Ball TP", "Eases the football into your hand when it is close", BALLTP_ENABLED,
     function(s) BALLTP_ENABLED = s end, "ballTp")
 UI.section(P.ball, "Ball Hitbox")
-UI.toggle(P.ball, "Catch Box", "A bigger catch area around the football: touching the box counts as touching the ball", HITBOX_ENABLED,
+UI.toggle(P.ball, "Catch Box", "A bigger catch area: any part of you inside the box pulls the football into your hand", HITBOX_ENABLED,
     function(s)
         HITBOX_ENABLED = s
         if not s then FX.resetHitbox() end
@@ -2738,13 +2692,15 @@ UI.slider(P.ball, "Ball Float (%)", 0, 100, ballFloat, 0, function(v) ballFloat 
 
 -- REACH
 UI.section(P.reach, "Arm Extender")
-UI.toggle(P.reach, "Arm Extender", "Hold click: your hands grow so catches register from farther away", ARM_ENABLED,
+UI.toggle(P.reach, "Arm Extender", "The football is pulled into your hand from up to Max Reach", ARM_ENABLED,
     function(s)
         ARM_ENABLED = s
         if not s then FX.resetArm() end
     end, "arm")
+UI.toggle(P.reach, "Only While Holding Click", "Off: works by itself. On: only while you hold click / R2", ARM_NEED_CLICK,
+    function(s) ARM_NEED_CLICK = s end, "armClick")
 UI.slider(P.reach, "Max Reach (studs)", 2, 60, armReach, 0, function(v) armReach = v end, "armReach")
-UI.info(P.reach, "Your hands are hidden while grown. It works when the game checks your hands touching the ball.", 40)
+UI.info(P.reach, "Works by moving the football to your hand, the same way Ball TP does.", 40)
 
 -- MOVEMENT
 UI.section(P.move, "Speed")
@@ -2775,13 +2731,13 @@ UI.slider(P.move, "Dive Strength (0 - 50)", 0, 50, diveStrength, 0, function(v)
     diveStrength = v
     FX.updateDive()
 end, "diveStrength")
-UI.section(P.move, "Jump")
-UI.toggle(P.move, "Jump Boost", "Raises your jump power", JUMP_ENABLED,
+UI.section(P.move, "Gravity")
+UI.toggle(P.move, "Gravity", "Only you: lower = floaty high jumps, higher = heavy fast falls", GRAVITY_ENABLED,
     function(s)
-        JUMP_ENABLED = s
-        if not s then FX.resetJump() end
-    end, "jump")
-UI.slider(P.move, "Jump Power (50 = normal)", 50, 250, jumpPower, 0, function(v) jumpPower = v end, "jumpPower")
+        GRAVITY_ENABLED = s
+        if not s then FX.resetGravity() end
+    end, "gravity")
+UI.slider(P.move, "Gravity (% of normal)", 10, 200, gravityPct, 0, function(v) gravityPct = v end, "gravityPct")
 
 -- AUTO STICKY
 UI.section(P.sticky, "Auto Sticky")
@@ -2863,7 +2819,7 @@ local function unload()
     BALLTP_ENABLED = false
     BALLMOD_ENABLED = false
     HITBOX_ENABLED = false
-    JUMP_ENABLED = false
+    GRAVITY_ENABLED = false
     clickDown = false
     for _, c in ipairs(conns) do
         pcall(function() c:Disconnect() end)
@@ -2873,7 +2829,7 @@ local function unload()
     pcall(FX.stickyOn, false)
     pcall(FX.resetBallTp)
     pcall(FX.resetHitbox)
-    pcall(FX.resetJump)
+    pcall(FX.resetGravity)
     pcall(FX.unhook)
     pcall(FX.resetDive)
     DIVE_ENABLED = false
@@ -3054,9 +3010,9 @@ do
     -- presets: values only, your toggles stay exactly as they are
     local PRESETS = {
         Legit = {ballTpReach = 12, ballTpStrength = 35, hitboxSize = 6, armReach = 10, throwBoost = 1.15,
-            ballFloat = 15, stickyPull = 35, stickyStick = 60, jumpPower = 60},
+            ballFloat = 15, stickyPull = 35, stickyStick = 60, gravityPct = 85},
         Blatant = {ballTpReach = 40, ballTpStrength = 100, hitboxSize = 20, armReach = 50, throwBoost = 2,
-            ballFloat = 70, stickyPull = 100, stickyStick = 100, jumpPower = 120},
+            ballFloat = 70, stickyPull = 100, stickyStick = 100, gravityPct = 35},
     }
     local function applyPreset(name)
         for id, v in pairs(PRESETS[name]) do
@@ -3195,7 +3151,7 @@ task.spawn(function()
             local running = {
                 ["Ball"] = BALLTP_ENABLED or HITBOX_ENABLED or BALLMOD_ENABLED,
                 ["Reach"] = ARM_ENABLED,
-                ["Movement"] = SPEED_ENABLED or BOOST_ENABLED or DIVE_ENABLED or JUMP_ENABLED,
+                ["Movement"] = SPEED_ENABLED or BOOST_ENABLED or DIVE_ENABLED or GRAVITY_ENABLED,
                 ["Auto Sticky"] = STICKY_ENABLED,
                 ["Pull Vector"] = PULL_ENABLED and (PULL_ALWAYS or PULL_CLICK),
             }
@@ -3218,7 +3174,7 @@ task.spawn(function()
                     add("Vector Pull" .. (PULL_ALWAYS and "  (always)" or ""))
                 end
                 if SPEED_ENABLED then add("Speed " .. loopSpeed) end
-                if JUMP_ENABLED then add("Jump Boost " .. jumpPower) end
+                if GRAVITY_ENABLED then add("Gravity " .. gravityPct .. "%") end
 
                 HUD.sub.Text = fpsText
                 HUD.sub.Visible = SHOW_FPS
@@ -3259,6 +3215,12 @@ local function cycleTab(dir)
     idx = ((idx - 1 + dir) % #tabOrder) + 1
     selectTab(tabOrder[idx])
     focusPage(tabOrder[idx])
+end
+
+local function overOpenBtn()
+    local p = UserInputService:GetMouseLocation()
+    local a, sz = openBtn.AbsolutePosition, openBtn.AbsoluteSize
+    return openBtn.Visible and p.X >= a.X and p.X <= a.X + sz.X and p.Y >= a.Y and p.Y <= a.Y + sz.Y
 end
 
 track(UserInputService.InputBegan:Connect(function(input, gp)
@@ -3317,10 +3279,13 @@ track(UserInputService.InputBegan:Connect(function(input, gp)
         clickDown = true
         return
     end
-    if gp then return end
-    if input.UserInputType == Enum.UserInputType.MouseButton1 and not menuOpen then
+    -- left click counts even when the game already used it (catches are usually bound by the game),
+    -- but not when you are pressing the K button
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and not menuOpen and not overOpenBtn() then
         clickDown = true
+        return
     end
+    if gp then return end
 end))
 
 track(UserInputService.InputEnded:Connect(function(input)
