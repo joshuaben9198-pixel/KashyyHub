@@ -1,6 +1,6 @@
 --[[
     Kashyy Hub - Universe Football
-    Menu: Right Shift (keyboard) / D-Pad Left (controller) / K button on the left of the screen.
+    Menu: Right Shift / K button (PC), D-Pad Left or Select (controller). Fully usable with a controller.
     No keybinds for features. Configs tab: save / load / delete settings, plus auto-load on start.
     Re-running the script unloads the old copy first, so you never get doubles.
 ]]
@@ -16,6 +16,7 @@ local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local GuiService = game:GetService("GuiService")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
@@ -49,22 +50,28 @@ end
 -------------------------------------------------
 -- SETTINGS
 -------------------------------------------------
--- Ball TP: pulls the ball into your hand (also out of other players' hands)
+-- Ball TP: eases the football into your hand when it is close
 local BALLTP_ENABLED = false
-local ballTpReach = 20       -- studs
-local ballTpStrength = 70    -- 1 - 100
-local BALLTP_AIR = false     -- only when the ball is in the air
+local ballTpReach = 20       -- studs (fixed)
+local ballTpStrength = 60    -- 1 - 100 (fixed)
 
--- Pull Ball In: gently steers the BALL toward you
-local BALLPULL_ENABLED = false
-local ballPullRange = 20     -- studs
-local ballPullStrength = 30  -- 1 - 100
+-- Ball hitbox: a box around the football; any part of you inside it counts as touching the ball
+local HITBOX_ENABLED = false
+local hitboxSize = 10        -- studs (edge of the catch box)
+local HITBOX_SHOW = true     -- draw the box around the ball
 
--- Arm extender (ported from Freezy Hub): stretches your arm to the ball while you hold click
+-- Ball manipulation: faster, flatter throws for balls you throw
+local BALLMOD_ENABLED = false
+local throwBoost = 1.4       -- 1 - 3 (speed multiplier at release)
+local ballFloat = 40         -- 0 - 100 (% of gravity cancelled in flight)
+
+-- Jump boost: a higher jump
+local JUMP_ENABLED = false
+local jumpPower = 75         -- 50 = normal
+
+-- Arm extender: your hands grow (invisibly) while you hold click, so catches register from far away
 local ARM_ENABLED = false
-local armReach = 25          -- how far away the ball can be and still be reached (studs)
-local armExtension = 2       -- how far the arm stretches (only when Arm Visual is on)
-local ARM_VISUAL = true      -- off: your arm stays normal, the reach still works
+local armReach = 20          -- how far away the ball can be and still be caught (studs)
 
 -- Boost: launches you upward when you are airborne on top of another player
 local BOOST_ENABLED = false
@@ -88,13 +95,10 @@ local MIN_SMOOTHNESS, MAX_SMOOTHNESS = 0.001, 3
 local MIN_RADIUS, MAX_RADIUS = 5, 500
 local MIN_SNAP, MAX_SNAP = 0.001, 15
 
--- Auto sticky (jump onto a player's head and stay on it)
+-- Auto sticky (jump onto a player's head and ride it)
 local STICKY_ENABLED = false
 local stickyPull = 50          -- 0 - 100
 local stickyStickiness = 100   -- 0 - 100
-local stickyRadius = 10        -- studs
-local STICKY_LEGIT = false         -- smooth, speed-capped, aims where you're heading
-local stickyCone = 140             -- degrees in front of you that it will aim at
 
 -- Loop speed
 local SPEED_ENABLED = false
@@ -138,13 +142,6 @@ local accentHooks = {}
 local function onAccent(fn)
     table.insert(accentHooks, fn)
     pcall(fn, accent)
-end
-
-local function setAccent(c)
-    accent = c
-    for _, fn in ipairs(accentHooks) do
-        pcall(fn, c)
-    end
 end
 
 local function paint(inst, prop)
@@ -391,16 +388,24 @@ local function ballScore(obj)
 end
 
 -- the football inside another player's character (exact names only, so helmets never match)
+local heldCache = setmetatable({}, {__mode = "k"})   -- character -> {part, t}
 local function heldBallOf(char)
+    local c = heldCache[char]
+    local now = os.clock()
+    if c and c.part and c.part.Parent and c.part:IsDescendantOf(char) then return c.part end
+    if c and now - c.t < 1.5 then return nil end
+    local found = nil
     for _, d in ipairs(char:GetDescendants()) do
         if d:IsA("BasePart") then
             local n = d.Name:lower()
             if n == "football" or n == "footballmain" or n == "pigskin" or toolBallHandle(d) then
-                return d
+                found = d
+                break
             end
         end
     end
-    return nil
+    heldCache[char] = {part = found, t = now}
+    return found
 end
 
 local function nearestHeldBall(origin)
@@ -474,7 +479,7 @@ task.spawn(function()
                 -- keep the current ball unless the new one is a clearly better match
                 local keep = cachedBall and cachedBall ~= found and (ballScore(cachedBall) or 99) <= foundScore
                 if not keep then cachedBall = found end
-            elseif not cachedBall and os.clock() - lastDeep > 4 then
+            elseif not cachedBall and not heldBallCached and os.clock() - lastDeep > 8 then
                 lastDeep = os.clock()
                 cachedBall = deepScan(origin)
             end
@@ -528,98 +533,6 @@ local function touchBall(ball)
         end
     end
 end
-
--------------------------------------------------
--- BALL TP
--- Any football within Reach (loose OR in another player's hands) is pulled
--- straight into your hand. Strength = how fast it flies in.
--------------------------------------------------
-local lastAssistTouch = 0
-local tpBall, tpSavedCollide = nil, nil
-
-local function tpRestore()
-    if tpBall and tpSavedCollide ~= nil then
-        pcall(function() tpBall.CanCollide = tpSavedCollide end)
-    end
-    tpBall, tpSavedCollide = nil, nil
-end
-
-track(RunService.Heartbeat:Connect(guarded("ballTp", function(dt)
-    if not BALLTP_ENABLED then
-        if tpBall then tpRestore() end
-        return
-    end
-
-    local char, hrp, hum = LocalPlayer.Character, getHRP(), getHumanoid()
-    if not char or not hrp or not hum or hum.Health <= 0 then tpRestore() return end
-
-    local ball = getAnyBall()
-    if not ball or not ball.Parent or ball:IsDescendantOf(char) then tpRestore() return end
-
-    local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm") or hrp
-    local target = hand.Position + hrp.CFrame.LookVector * 0.6
-    local offset = target - ball.Position
-    local dist = offset.Magnitude
-    if dist > ballTpReach then tpRestore() return end
-
-    local held = isHeld(ball)
-    if BALLTP_AIR and not held and not isBallInAir(ball) then tpRestore() return end
-
-    if tpBall ~= ball then
-        tpRestore()
-        tpBall = ball
-        pcall(function() tpSavedCollide = ball.CanCollide end)
-    end
-    pcall(function()
-        ball.CanCollide = false
-        if ball.Anchored then ball.Anchored = false end
-    end)
-
-    local speed = 80 + ballTpStrength * 4           -- 84 .. 480 studs per second
-    local step = dist <= 3 and dist or math.min(dist, speed * dt)
-    local newPos = dist > 0.001 and (ball.Position + offset.Unit * step) or ball.Position
-    pcall(function()
-        ball.CFrame = CFrame.new(newPos) * (ball.CFrame - ball.CFrame.Position)
-        ball.AssemblyLinearVelocity = Vector3.zero
-        ball.AssemblyAngularVelocity = Vector3.zero
-    end)
-
-    local now = os.clock()
-    if dist <= 12 and now - lastAssistTouch > 0.05 then
-        lastAssistTouch = now
-        touchBall(ball)
-    end
-end)))
-
--------------------------------------------------
--- PULL BALL IN: gently steers the BALL toward you
--- (only has an effect if the game lets your client move the ball)
--------------------------------------------------
-local lastPullTouch = 0
-track(RunService.Heartbeat:Connect(guarded("ballPull", function(dt)
-    if not BALLPULL_ENABLED then return end
-
-    local hrp, ball = getHRP(), getFootball()
-    if not hrp or not ball then return end
-
-    local dist = (ball.Position - hrp.Position).Magnitude
-    if dist > ballPullRange or dist < 1.5 then return end
-
-    local now = os.clock()
-    if dist <= 8 and now - lastPullTouch > 0.1 then
-        lastPullTouch = now
-        touchBall(ball)
-    end
-
-    local s = math.clamp(ballPullStrength, 1, 100) / 100
-    local target = hrp.Position + hrp.CFrame.LookVector * 2.5 + Vector3.new(0, 1, 0)
-    local desired = (target - ball.Position) * (3 + s * 12)
-    if desired.Magnitude > 45 then desired = desired.Unit * 45 end
-
-    local alpha = 1 - math.exp(-(1 + s * 14) * dt)
-    local vel = ball.AssemblyLinearVelocity
-    ball.AssemblyLinearVelocity = vel:Lerp(desired, alpha * (0.25 + 0.75 * s))
-end)))
 
 -------------------------------------------------
 -- FPS BOOST
@@ -737,6 +650,10 @@ FX.unhook = function() end
 FX.updateDive = function() end
 FX.resetDive = function() end
 FX.stickyLocked = function() return false end
+FX.resetBallTp = function() end
+FX.resetHitbox = function() end
+FX.resetJump = function() end
+FX.stickyOn = function() end
 
 -- runs a feature block; if it errors, the rest of the hub still loads and you get a warning
 local function section(name, fn)
@@ -747,99 +664,339 @@ local function section(name, fn)
 end
 
 -------------------------------------------------
--- ARM EXTENDER (ported from Freezy Hub)
--- Hold click / R2: stretches your right shoulder toward the ball.
+-- BALL CONTROL (Ball TP + Arm Extender + Catch Box)
+-- Only things that REPLICATE count on the server: your position, and the ball's position while you
+-- own it. So all three features work the way Ball TP does, by moving the ball to your hand.
+--   Ball TP       a ball inside Reach is eased to your hand (gentle, curves in)
+--   Arm Extender  hold click with the ball inside Max Reach: it is pulled to your hand fast
+--   Catch Box     any part of you inside the box around the ball: it is pulled to your hand fast
+-- A ball in another player's hands is only reached for (touch events), never dragged.
 -------------------------------------------------
-section("arm", function()
-    -- The stretch is applied ON TOP of whatever the game does to the shoulder, so the game's own
-    -- arm aiming keeps working. Nothing is forced back to an old value.
-    local shoulderPart = nil
-    local baseC0, appliedC0 = nil, nil
-    local lastArmTouch = 0
+section("ballTp", function()
+    local GROUP = "BallTPPull"
+    local PhysicsService = game:GetService("PhysicsService")
+    local groupReady = false
 
-    local function findShoulder(char)
-        local sh = char:FindFirstChild("Right Shoulder", true) or char:FindFirstChild("RightShoulder", true)
-        if sh and sh:IsA("Motor6D") then return sh end
-        return nil
+    -- a collision group that doesn't collide with the map or itself, so the ball glides to you
+    local function ensureGroup()
+        if groupReady then return true end
+        local ok = pcall(function()
+            if not PhysicsService:IsCollisionGroupRegistered(GROUP) then
+                PhysicsService:RegisterCollisionGroup(GROUP)
+            end
+            PhysicsService:CollisionGroupSetCollidable(GROUP, "Default", false)
+            PhysicsService:CollisionGroupSetCollidable(GROUP, GROUP, false)
+        end)
+        groupReady = ok
+        return ok
     end
 
-    local function forget()
-        shoulderPart, baseC0, appliedC0 = nil, nil, nil
-    end
+    local prepared, saved = nil, nil
 
-    function FX.resetArm()
-        if shoulderPart and baseC0 and appliedC0 then
+    local function restore()
+        if prepared and saved then
             pcall(function()
-                if shoulderPart.C0 == appliedC0 then shoulderPart.C0 = baseC0 end
+                if prepared.Parent then
+                    prepared.CanCollide = saved.canCollide
+                    prepared.CollisionGroup = saved.group
+                end
             end)
         end
-        forget()
+        prepared, saved = nil, nil
+    end
+    function FX.resetBallTp() restore() end
+
+    -- one-time setup per ball
+    local function prepare(ball)
+        if prepared == ball then return end
+        restore()
+        prepared = ball
+        saved = {canCollide = ball.CanCollide, group = ball.CollisionGroup}
+        boostSimRadius()
+        pcall(function() ball:SetNetworkOwner(LocalPlayer) end)
+        pcall(function()
+            ball.Anchored = false
+            ball.Massless = false
+        end)
+        if ensureGroup() then
+            pcall(function() ball.CollisionGroup = GROUP end)
+        end
+        pcall(function() ball.CanCollide = false end)
     end
 
-    track(RunService.RenderStepped:Connect(guarded("arm", function()
-        local char = LocalPlayer.Character
-        local shoulder = char and findShoulder(char)
-
-        if shoulder ~= shoulderPart then
-            FX.resetArm()
-            shoulderPart = shoulder
-        end
-        if not shoulder then return end
-
-        local current = shoulder.C0
-        -- did the game change the shoulder since we last touched it?
-        local untouched = appliedC0 ~= nil and current == appliedC0
-        local base = untouched and baseC0 or current
-        if not untouched then appliedC0 = nil end
-
-        local hrp = char:FindFirstChild("HumanoidRootPart")
-        local football = ARM_ENABLED and clickDown and getFootball() or nil
-        local target = base
-
-        if football and hrp then
-            local direction = football.Position - hrp.Position
-            local distance = direction.Magnitude
-            if distance <= armReach and distance > 0.001 then
-                -- the reach itself: your hands count as touching the ball from this far away
-                local now = os.clock()
-                if now - lastArmTouch > 0.05 then
-                    lastArmTouch = now
-                    touchBall(football)
-                end
-                -- the visible stretch is optional (Arm Visual)
-                if ARM_VISUAL then
-                    local localDirection = hrp.CFrame:VectorToObjectSpace(direction.Unit)
-                    target = base * CFrame.new(
-                        localDirection.X * armExtension,
-                        localDirection.Y * armExtension,
-                        localDirection.Z * armExtension
-                    )
+    -- is any part of you inside the catch box around the ball?
+    local function boxHasYou(char, ball)
+        local half = math.clamp(hitboxSize, 2, 60) / 2
+        for _, name in ipairs(CATCH_PARTS) do
+            local p = char:FindFirstChild(name)
+            if p and p:IsA("BasePart") then
+                local rel = p.Position - ball.Position
+                local reach = half + math.max(p.Size.X, p.Size.Y, p.Size.Z) / 2
+                if math.abs(rel.X) <= reach and math.abs(rel.Y) <= reach and math.abs(rel.Z) <= reach then
+                    return true
                 end
             end
         end
+        return false
+    end
 
-        if target == base then
-            -- nothing to stretch: ease back, then step out of the way completely
-            if appliedC0 then
-                local eased = current:Lerp(base, 0.5)
-                shoulder.C0 = eased
-                appliedC0 = eased
-                baseC0 = base
-                if (eased.Position - base.Position).Magnitude < 0.01 then
-                    shoulder.C0 = base
-                    appliedC0, baseC0 = nil, nil
-                end
-            else
-                baseC0 = nil
+    local lastTouch = 0
+    track(RunService.Heartbeat:Connect(guarded("ballTp", function(dt)
+        if not (BALLTP_ENABLED or HITBOX_ENABLED or ARM_ENABLED) then
+            if prepared then restore() end
+            return
+        end
+
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not hrp or not hum or hum.Health <= 0 then return end
+
+        local ball = getAnyBall()
+        if not ball or ball:IsDescendantOf(char) then
+            if prepared then restore() end
+            return
+        end
+
+        -- aim point: your right hand
+        local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm")
+        local target = hand and (hand.Position + hrp.CFrame.LookVector * 0.5)
+            or (hrp.Position + hrp.CFrame.LookVector * 1.3 + Vector3.new(0, 1.1, 0))
+        local toTarget = target - ball.Position
+        local d = toTarget.Magnitude
+
+        -- who is asking for the ball?
+        local snap = (ARM_ENABLED and clickDown and d <= armReach)
+            or (HITBOX_ENABLED and boxHasYou(char, ball))
+        local ease = BALLTP_ENABLED and d <= ballTpReach
+        if not snap and not ease then
+            if prepared == ball then restore() end
+            return
+        end
+
+        local now = os.clock()
+        local function touch()
+            if now - lastTouch >= 0.05 then
+                lastTouch = now
+                touchBall(ball)
+            end
+        end
+
+        -- in another player's hands: just reach for it, never drag it
+        if isHeld(ball) then
+            if prepared then restore() end
+            touch()
+            return
+        end
+
+        prepare(ball)
+        if d < 0.05 then return end
+
+        -- the last few studs: put the ball right in your hand so the catch always registers
+        if d <= 3.5 then
+            ball.CFrame = CFrame.new(target) * (ball.CFrame - ball.CFrame.Position)
+            ball.AssemblyLinearVelocity = Vector3.zero
+            touch()
+            return
+        end
+
+        if snap then
+            -- Arm Extender / Catch Box: straight at your hand, fast
+            ball.AssemblyLinearVelocity = (toTarget / d) * math.clamp(60 + d * 20, 60, 220)
+            ball.AssemblyAngularVelocity = Vector3.zero
+            if d <= 12 then touch() end
+            return
+        end
+
+        -- Ball TP: gentle, curves in instead of homing
+        local strength = math.clamp(ballTpStrength, 1, 100) / 100
+        local speed = math.clamp(10 + d * 12, 12, 70) * (0.35 + 1.1 * strength)
+        local desired = (toTarget / d) * speed
+        desired = Vector3.new(desired.X, math.clamp(desired.Y, -12, 12), desired.Z)
+        local alpha = math.clamp(dt * (8 + 16 * strength), 0.05, 0.5)
+        ball.AssemblyLinearVelocity = ball.AssemblyLinearVelocity:Lerp(desired, alpha)
+        ball.AssemblyAngularVelocity = ball.AssemblyAngularVelocity * 0.8
+        if d <= 8 then touch() end
+    end)))
+end)
+
+-------------------------------------------------
+-- BALL HITBOX (catch box): draws the box around the loose football.
+-- The catching itself happens in Ball Control above (a part of you inside the box pulls the ball in).
+-------------------------------------------------
+section("ballHitbox", function()
+    local boxPart, selBox = nil, nil
+
+    local function destroyBox()
+        if selBox then pcall(function() selBox:Destroy() end) selBox = nil end
+        if boxPart then pcall(function() boxPart:Destroy() end) boxPart = nil end
+    end
+    function FX.resetHitbox() destroyBox() end
+
+    local function ensureBox()
+        if boxPart and boxPart.Parent then return end
+        destroyBox()
+        boxPart = Instance.new("Part")
+        boxPart.Name = "KashyyCatchBox"
+        boxPart.Anchored = true
+        boxPart.CanCollide = false
+        boxPart.CanQuery = false
+        boxPart.CanTouch = false
+        boxPart.CastShadow = false
+        boxPart.Transparency = 1
+        boxPart.Parent = Workspace.CurrentCamera or Workspace
+
+        selBox = Instance.new("SelectionBox")
+        selBox.Adornee = boxPart
+        selBox.Color3 = Color3.fromRGB(255, 255, 255)
+        selBox.SurfaceColor3 = Color3.fromRGB(255, 255, 255)
+        selBox.LineThickness = 0.04
+        selBox.Parent = boxPart
+    end
+
+    local function showBox(on)
+        if not selBox then return end
+        selBox.Transparency = on and 0 or 1
+        selBox.SurfaceTransparency = on and 0.93 or 1
+    end
+
+    track(RunService.RenderStepped:Connect(guarded("ballHitbox", function()
+        if not HITBOX_ENABLED then
+            if boxPart then destroyBox() end
+            return
+        end
+
+        local char = LocalPlayer.Character
+        local ball = getFootball()
+        if not char or not ball or not ball.Parent then
+            showBox(false)
+            return
+        end
+
+        ensureBox()
+        local edge = math.clamp(hitboxSize, 2, 60)
+        local size = Vector3.new(edge, edge, edge)
+        if boxPart.Size ~= size then boxPart.Size = size end
+        boxPart.CFrame = CFrame.new(ball.Position)
+        showBox(HITBOX_SHOW)
+
+    end)))
+end)
+
+-------------------------------------------------
+-- BALL MANIPULATION
+-- When the ball leaves your hands with real speed (a throw), its speed is multiplied once
+-- (Throw Speed) and a share of gravity is cancelled while it flies (Ball Float), so it travels
+-- faster and flatter. Drops and soft tosses are left alone.
+-------------------------------------------------
+section("ballMod", function()
+    local function scan(container)
+        for _, c in ipairs(container:GetChildren()) do
+            if c:IsA("BasePart") then
+                local n = c.Name:lower()
+                if n == "football" or n == "footballmain" or n == "pigskin" then return c end
+            elseif c:IsA("Tool") or c:IsA("Model") then
+                local h = c:FindFirstChild("Handle")
+                if h and h:IsA("BasePart") and toolBallHandle(h) then return h end
+            end
+        end
+        return nil
+    end
+
+    -- the ball in your hands: a child of your character or of a hand
+    local function myBall(char)
+        local b = scan(char)
+        if b then return b end
+        for _, name in ipairs({"RightHand", "LeftHand", "Right Arm", "Left Arm"}) do
+            local hand = char:FindFirstChild(name)
+            b = hand and scan(hand)
+            if b then return b end
+        end
+        return nil
+    end
+
+    local held, thrown, thrownAt, boosted = nil, nil, 0, false
+
+    track(RunService.Heartbeat:Connect(guarded("ballMod", function(dt)
+        if not BALLMOD_ENABLED then
+            held, thrown = nil, nil
+            return
+        end
+        local char = LocalPlayer.Character
+        if not char then return end
+        local now = os.clock()
+
+        local mine = myBall(char)
+        if mine then
+            held, thrown = mine, nil
+            return
+        end
+
+        -- the ball just left your hands: that is a throw
+        if held and held.Parent and not held:IsDescendantOf(char) then
+            thrown, thrownAt, boosted = held, now, false
+        end
+        held = nil
+        if not thrown or not thrown.Parent then
+            thrown = nil
+            return
+        end
+
+        local age = now - thrownAt
+        local vel = thrown.AssemblyLinearVelocity
+        if age > 4 or (age > 0.5 and vel.Magnitude < 6) then
+            thrown = nil
+            return
+        end
+
+        if not boosted then
+            if age > 0.03 and vel.Magnitude > 15 then
+                thrown.AssemblyLinearVelocity = vel * math.clamp(throwBoost, 1, 3)
+                boosted = true
+            elseif age > 0.4 then
+                thrown = nil -- it was a drop, not a throw
             end
             return
         end
 
-        local nextC0 = current:Lerp(target, 0.5)
-        shoulder.C0 = nextC0
-        appliedC0 = nextC0
-        baseC0 = base
+        if ballFloat > 0 then
+            thrown.AssemblyLinearVelocity = vel + Vector3.new(0, Workspace.Gravity * dt * (math.clamp(ballFloat, 0, 100) / 100), 0)
+        end
     end)))
+end)
+
+-------------------------------------------------
+-- JUMP BOOST
+-- Holds your jump power at the slider value while it is on, and puts the original back when off.
+-------------------------------------------------
+section("jump", function()
+    local savedJump, savedUse = nil, nil
+
+    local function restore()
+        local hum = getHumanoid()
+        if hum and savedJump then
+            pcall(function()
+                hum.UseJumpPower = savedUse
+                hum.JumpPower = savedJump
+            end)
+        end
+        savedJump, savedUse = nil, nil
+    end
+    function FX.resetJump() restore() end
+
+    track(RunService.Heartbeat:Connect(guarded("jump", function()
+        if not JUMP_ENABLED then
+            if savedJump then restore() end
+            return
+        end
+        local hum = getHumanoid()
+        if not hum then return end
+        if savedJump == nil then savedJump, savedUse = hum.JumpPower, hum.UseJumpPower end
+        if not hum.UseJumpPower then hum.UseJumpPower = true end
+        if hum.JumpPower ~= jumpPower then hum.JumpPower = jumpPower end
+    end)))
+
+    track(LocalPlayer.CharacterAdded:Connect(function() savedJump, savedUse = nil, nil end))
 end)
 
 -------------------------------------------------
@@ -1020,371 +1177,522 @@ section("dive", function()
 end)
 
 -------------------------------------------------
--- AUTO STICKY
--- Jump near another player: you steer onto their head, then ride it
--- until you move or jump off.
---   Pull        how hard you're steered toward the head in the air
---   Stickiness  how tightly you stay centred on the head
---   Legit Mode  human-like: short reaction delay, eased-in pull, speed and
---               acceleration capped to normal air control, only aims at
---               heads you are facing or moving toward, one target per jump,
---               tiny natural drift, and never teleports you (velocity only)
+-- AUTO STICKY (exact code from Wave Hub's HeadHop)
+-- Pull Strength and Stickiness come from the two sliders on the Auto Sticky tab.
 -------------------------------------------------
 section("sticky", function()
-    local armed, armedAt, pullAt, landedAt = false, 0, 0, 0
-    local holdHead, holdOffset = nil, Vector3.zero
-    local pullTarget, targetVel = nil, Vector3.zero
-    local ignoreHead, ignoreUntil = nil, 0
-    local lastJumpReq, lastRelease = 0, 0
-    local airSince = 0
-    local noiseSeed = math.random() * 100
+local player = LocalPlayer
+local HeadHop = {}
+do
+	-- the two sliders in the menu are Wave's two settings (0 - 100 in the menu = 0 - 1 here)
+	local settings = setmetatable({}, {
+		__index = function(_, key)
+			if key == "PullStrength" then return math.clamp(stickyPull / 100, 0, 1) end
+			if key == "Stickiness" then return math.clamp(stickyStickiness / 100, 0, 1) end
+			return nil
+		end,
+	})
 
-    -- other players' velocity is unreliable on your client, so measure it from their movement
-    local samples = {}
-    local function headVel(head)
-        local now = os.clock()
-        local pos = head.Position
-        local sm = samples[head]
-        if not sm then
-            samples[head] = {pos = pos, t = now, vel = Vector3.zero}
-            return Vector3.zero
-        end
-        local dtm = now - sm.t
-        if dtm > 0.008 then
-            local v = (pos - sm.pos) / dtm
-            if v.Magnitude > 400 then v = sm.vel end -- teleport
-            sm.vel = sm.vel:Lerp(v, 0.5)
-            sm.pos, sm.t = pos, now
-        end
-        return flat(sm.vel)
-    end
+	local CFG = {
 
-    local MAX_BELOW, MAX_ABOVE = 5, 6
-    local MAX_PULL_HEIGHT = 10
-    local MAX_PULL_SPEED = 160       -- non-legit cap (rockets and fast runners)
-    local MAX_HEAD_OFFSET = 0.75
-    local RELEASE_COOLDOWN = 0.45
-    local ARM_WINDOW = 3.5           -- how long one jump stays armed
-    local LATCH_GRACE = 0.12         -- landing detection grace period
+		SearchRadius = 7,
+		MaxBelow = 5,
+		MaxAbove = 6,
+		MaxPullSpeed = 60,
+		PullForce = 15000,
+		FastArrive = 0.7,
+		MaxPullHeight = 10, -- only pull when you are within this many studs above their head
 
-    local function legLength(hum, hrp)
-        local len = hrp.Size.Y / 2 + hum.HipHeight
-        if hum.RigType == Enum.HumanoidRigType.R6 then len = len + 2 end
-        return len
-    end
+		StickForce = 60000,
+		CenterPull = 2,
+		MaxHeadOffset = 0.75, -- furthest from the center of their head it will hold you
+		MaxFollowAbove = 8, -- stops following if your feet are more than this many studs above their head
+		MaxFollowBelow = 4, -- stops following if your feet drop more than this below the top of their head
+		MoveThreshold = 0.1,
+	}
 
-    local function eachHead(fn)
-        for _, plr in ipairs(Players:GetPlayers()) do
-            if plr ~= LocalPlayer then
-                local ch = plr.Character
-                local head = ch and ch:FindFirstChild("Head")
-                local h = ch and ch:FindFirstChildOfClass("Humanoid")
-                if head and head:IsA("BasePart") and h and h.Health > 0 then
-                    fn(head)
-                end
-            end
-        end
-    end
+	local stickyOn = false
+	local running = false
+	local conns = {}
+	local charConns = {}
 
-    -- is the point in front of where you are facing / moving?
-    local function inCone(hrp, pos)
-        if stickyCone >= 359 then return true end
-        local to = flat(pos - hrp.Position)
-        if to.Magnitude < 2.5 then return true end
+	local character, humanoid, root
+	local attach, pullMover, stickMover
 
-        local vel = flat(hrp.AssemblyLinearVelocity)
-        local facing = vel.Magnitude > 3 and vel or flat(hrp.CFrame.LookVector)
-        if facing.Magnitude < 0.01 then return true end
+	local pullTarget = nil
+	local stickModel = nil
+	local stickOffset = nil
+	local lastContact = 0
+	local lastTheirYaw = nil
+	local jumpedOff = false
+	local lastJumpRequest = 0
+	local stickArmed = false -- only true after a jump you actually pressed
 
-        return facing.Unit:Dot(to.Unit) >= math.cos(math.rad(stickyCone / 2))
-    end
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
 
-    local function validTarget(head, hrp)
-        if not head or not head.Parent then return false end
-        local hh = head.Parent:FindFirstChildOfClass("Humanoid")
-        if not hh or hh.Health <= 0 then return false end
-        local d = (flat(head.Position) - flat(hrp.Position)).Magnitude
-        local dy = head.Position.Y - hrp.Position.Y
-        return d <= stickyRadius * 1.4 and dy >= -MAX_BELOW and dy <= MAX_ABOVE
-    end
+	local lastFindAt = 0
 
-    -- locks onto one head per jump so it never flips between players
-    local function pickTarget(hrp)
-        if pullTarget and validTarget(pullTarget, hrp) then
-            return pullTarget
-        end
+	-- other players' velocity is unreliable on your client: measure it from their movement
+	local velSamples = {}
+	local function measureVel(part)
+		local now = os.clock()
+		local pos = part.Position
+		local sm = velSamples[part]
+		if not sm then
+			velSamples[part] = { pos = pos, t = now, vel = Vector3.zero }
+			return Vector3.zero
+		end
+		local dtm = now - sm.t
+		if dtm > 0.008 then
+			local v = (pos - sm.pos) / dtm
+			if v.Magnitude > 400 then v = sm.vel end
+			sm.vel = sm.vel:Lerp(v, 0.5)
+			sm.pos, sm.t = pos, now
+		end
+		return Vector3.new(sm.vel.X, 0, sm.vel.Z)
+	end
 
-        local now = os.clock()
-        local best, bestDist = nil, math.huge
-        eachHead(function(head)
-            if head == ignoreHead and now < ignoreUntil then return end
-            local d = (flat(head.Position) - flat(hrp.Position)).Magnitude
-            local dy = head.Position.Y - hrp.Position.Y
-            if d > stickyRadius or dy < -MAX_BELOW or dy > MAX_ABOVE then return end
-            if STICKY_LEGIT and not inCone(hrp, head.Position) then return end
-            if d < bestDist then best, bestDist = head, d end
-        end)
+	-- is this head up in the air (standing / jumping player) and not on the floor (tackled / diving)?
+	local elevParams = RaycastParams.new()
+	elevParams.FilterType = Enum.RaycastFilterType.Exclude
+	local elevCache = {}
+	local function elevated(head)
+		local now = os.clock()
+		local c = elevCache[head]
+		if c and now - c.t < 0.15 then return c.v end
+		local list = {}
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr.Character then table.insert(list, plr.Character) end
+		end
+		elevParams.FilterDescendantsInstances = list
+		local res = workspace:Raycast(head.Position, Vector3.new(0, -40, 0), elevParams)
+		local groundY = res and res.Position.Y or (head.Position.Y - 40)
+		local v = (head.Position.Y + head.Size.Y / 2) - groundY >= 3
+		elevCache[head] = { t = now, v = v }
+		return v
+	end
 
-        pullTarget = best
-        if best then targetVel = headVel(best) end
-        return best
-    end
+	local function isAlive(model)
+		local hum = model and model:FindFirstChildOfClass("Humanoid")
+		return hum and hum.Health > 0
+	end
 
-    local function headUnderFeet(hum, hrp)
-        local feetY = hrp.Position.Y - legLength(hum, hrp)
-        local best, bestDist = nil, 3
-        eachHead(function(head)
-            local d = (flat(head.Position) - flat(hrp.Position)).Magnitude
-            local gap = feetY - (head.Position.Y + head.Size.Y / 2)
-            if d <= bestDist and gap >= -1.5 and gap <= 3 then
-                best, bestDist = head, d
-            end
-        end)
-        return best
-    end
+	local function legLength()
+		local extra = (humanoid.RigType == Enum.HumanoidRigType.R6) and 2 or 0
+		return root.Size.Y / 2 + humanoid.HipHeight + extra
+	end
 
-    local function clearState()
-        holdHead = nil
-        holdOffset = Vector3.zero
-        pullTarget = nil
-        armed = false
-        landedAt = 0
-        airSince = 0
-    end
+	local function findBestHead()
+		if not root then return nil end
+		local best, bestDist = nil, math.huge
+		local fv = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
+		if fv.Magnitude <= 3 then fv = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z) end
+		local facing = fv.Magnitude > 0.01 and fv.Unit or Vector3.zero
+		for _, other in ipairs(Players:GetPlayers()) do
+			local char = other.Character
+			if other ~= player and char and isAlive(char) then
+				local head = char:FindFirstChild("Head")
+				if head then
+					local offset = head.Position - root.Position
+					local flatDist = Vector3.new(offset.X, 0, offset.Z).Magnitude
+					if flatDist <= CFG.SearchRadius
+						and offset.Y >= -CFG.MaxBelow
+						and offset.Y <= CFG.MaxAbove
+						and elevated(head) then
+						-- heads in front of you win over heads behind you
+						local score = flatDist
+						if facing.Magnitude > 0 and flatDist > 0.5 then
+							score = flatDist * (1.6 - 0.6 * facing:Dot(Vector3.new(offset.X, 0, offset.Z).Unit))
+						end
+						if score < bestDist then best, bestDist = head, score end
+					end
+				end
+			end
+		end
+		return best
+	end
 
-    local function releaseStick()
-        clearState()
-        lastRelease = os.clock()
-    end
+	-- walk up through helmets / gear models until we reach the actual player character
+	local function characterFromPart(part)
+		local model = part and part:FindFirstAncestorOfClass("Model")
+		while model do
+			if Players:GetPlayerFromCharacter(model) then return model end
+			model = model:FindFirstAncestorOfClass("Model")
+		end
+		return nil
+	end
 
-    function FX.stickyLocked()
-        return holdHead ~= nil
-    end
+	local function getStandingCharacter()
+		local reach = legLength() + 1.5
+		rayParams.FilterDescendantsInstances = { character }
+		local dir = Vector3.new(0, -reach, 0)
+		local result = workspace:Spherecast(root.Position, 1, dir, rayParams)
+			or workspace:Raycast(root.Position, dir, rayParams)
+		if result then
+			local model = characterFromPart(result.Instance)
+			if model and model ~= character and isAlive(model) then
+				return model
+			end
+		end
 
-    -- in the air: steer toward the target's head
-    local function updatePull(hum, hrp, dt, now)
-        local p = math.clamp(stickyPull / 100, 0, 1)
-        if p <= 0 then return end
+		-- backup: is someone's head right under your feet? (works even if the game hides heads from raycasts)
+		for _, other in ipairs(Players:GetPlayers()) do
+			local char = other.Character
+			if other ~= player and char and isAlive(char) then
+				local head = char:FindFirstChild("Head")
+				if head then
+					local off = root.Position - head.Position
+					local flat = Vector3.new(off.X, 0, off.Z).Magnitude
+					local above = off.Y
+					if flat < 2.5 and above > 0 and above < reach + head.Size.Y then
+						return char
+					end
+				end
+			end
+		end
+		return nil
+	end
 
-        local head = pickTarget(hrp)
-        if not head then return end
+	local function headYawCFrame(model)
+		local head = model:FindFirstChild("Head")
+		local theirRoot = model:FindFirstChild("HumanoidRootPart") or head
+		if not head then return nil end
+		local look = theirRoot.CFrame.LookVector
+		look = Vector3.new(look.X, 0, look.Z)
+		if look.Magnitude < 0.01 then look = Vector3.new(0, 0, -1) end
+		-- no turning: your spot is kept in world directions, so you don't spin when they turn
+		return CFrame.new(head.Position), math.atan2(-look.X, -look.Z)
+	end
 
-        local pos = hrp.Position
-        local standY = head.Position.Y + head.Size.Y / 2 + legLength(hum, hrp)
-        local dy = standY - pos.Y
-        if dy > MAX_PULL_HEIGHT then return end
+	local holdingLastFrame = false
 
-        local vel = hrp.AssemblyLinearVelocity
-        local g = Workspace.Gravity
-        local vy = vel.Y
+	local function releaseStick()
+		stickModel, stickOffset, lastTheirYaw = nil, nil, nil
+		if stickMover then stickMover.Enabled = false end
+		holdingLastFrame = false
+	end
 
-        -- time until you are at head height
-        local disc = vy * vy - 2 * g * dy
-        -- legit: don't magnetise toward heads you can't actually reach
-        if STICKY_LEGIT and disc < 0 and dy > 1.5 then return end
+	local function cleanupCharacter()
+		for _, c in ipairs(charConns) do c:Disconnect() end
+		table.clear(charConns)
+		pullTarget = nil
+		releaseStick()
+		if pullMover then pullMover:Destroy() end
+		if stickMover then stickMover:Destroy() end
+		if attach then attach:Destroy() end
+		attach, pullMover, stickMover = nil, nil, nil
+		character, humanoid, root = nil, nil, nil
+		jumpedOff = false
+		stickArmed = false
+	end
 
-        local t
-        if disc >= 0 then
-            t = (vy + math.sqrt(disc)) / g
-        else
-            t = math.max(vy / g, 0) + 0.1
-        end
-        t = math.max(t * (1 - 0.6 * p), 0.06)
+	local function onCharacterAdded(char)
+		cleanupCharacter()
+		local hum = char:WaitForChild("Humanoid", 10)
+		local hrp = char:WaitForChild("HumanoidRootPart", 10)
 
-        -- smoothed target velocity (replicated velocity is noisy)
-        targetVel = targetVel:Lerp(headVel(head), 0.6)
+		if not running or not hum or not hrp or player.Character ~= char then return end
 
-        local aim = flat(head.Position) + targetVel * t
-        local err = aim - flat(pos)
-        local cur = flat(vel)
+		character, humanoid, root = char, hum, hrp
 
-        local needed
-        if err.Magnitude < 2.2 then
-            -- close in: match the target's motion and ease the last stretch
-            needed = targetVel + err * 6
-        else
-            needed = err / t
-        end
+		attach = Instance.new("Attachment")
+		attach.Name = "WaveHeadHopAttachment"
+		attach.Parent = root
 
-        if STICKY_LEGIT then
-            -- slow organic drift so the path isn't a perfect line
-            local n = math.noise(now * 2.5, noiseSeed, 0)
-            local perp = Vector3.new(-needed.Z, 0, needed.X)
-            if perp.Magnitude > 0.01 then
-                needed = needed + perp.Unit * (n * 1.6)
-            end
+		pullMover = Instance.new("LinearVelocity")
+		pullMover.Name = "WaveHeadHopPull"
+		pullMover.Attachment0 = attach
+		pullMover.RelativeTo = Enum.ActuatorRelativeTo.World
+		pullMover.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+		pullMover.PrimaryTangentAxis = Vector3.new(1, 0, 0)
+		pullMover.SecondaryTangentAxis = Vector3.new(0, 0, 1)
+		pullMover.ForceLimitMode = Enum.ForceLimitMode.Magnitude
+		pullMover.Enabled = false
+		pullMover.Parent = root
 
-            -- never faster than normal air control (plus what you already carry)
-            local base = math.max(hum.WalkSpeed, 16)
-            local cap = math.max(base * (1 + 0.7 * p), cur.Magnitude, targetVel.Magnitude * 1.25 + 8)
-            if needed.Magnitude > cap then needed = needed.Unit * cap end
+		stickMover = Instance.new("AlignPosition")
+		stickMover.Name = "WaveHeadHopStick"
+		stickMover.Mode = Enum.PositionAlignmentMode.OneAttachment
+		stickMover.Attachment0 = attach
+		stickMover.ForceLimitMode = Enum.ForceLimitMode.PerAxis
+		stickMover.Responsiveness = 200
+		stickMover.MaxVelocity = math.huge
+		stickMover.ApplyAtCenterOfMass = true
+		stickMover.Enabled = false
+		stickMover.Parent = root
 
-            -- eased-in, acceleration limited (no snapping)
-            local ramp = math.clamp((now - pullAt) / 0.1, 0, 1)
-            local delta = needed - cur
-            local maxDv = (110 + 260 * p) * ramp * dt
-            if delta.Magnitude > maxDv then delta = delta.Unit * maxDv end
-            local nv = cur + delta
-            hrp.AssemblyLinearVelocity = Vector3.new(nv.X, vel.Y, nv.Z)
-        else
-            if needed.Magnitude > MAX_PULL_SPEED then
-                needed = needed.Unit * MAX_PULL_SPEED
-            end
-            local blended = cur:Lerp(needed, p)
-            hrp.AssemblyLinearVelocity = Vector3.new(blended.X, vel.Y, blended.Z)
-        end
-    end
+		table.insert(charConns, humanoid.StateChanged:Connect(function(_, newState)
+			if newState == Enum.HumanoidStateType.Jumping then
+				-- only count jumps you actually pressed (not pushes / physics)
+				if os.clock() - lastJumpRequest < 0.5 then
+					jumpedOff = true
+					stickArmed = true
+					if stickyOn then
+						pullTarget = findBestHead()
+					end
+				end
+			elseif newState == Enum.HumanoidStateType.Landed
+				or newState == Enum.HumanoidStateType.Running
+				or newState == Enum.HumanoidStateType.Dead then
+				pullTarget = nil
+			end
+		end))
+	end
 
-    local function latch(head, hrp)
-        holdHead = head
-        airSince = 0
-        local off = flat(hrp.Position - head.Position)
-        holdOffset = off.Magnitude > MAX_HEAD_OFFSET and off.Unit * MAX_HEAD_OFFSET or off
-    end
+	local function updatePull(airborne, isMoving, moveDir)
+		-- nobody was close at takeoff: keep looking while you are in the air
+		if airborne and stickArmed and not stickModel
+			and not (pullTarget and pullTarget.Parent and isAlive(pullTarget.Parent)) then
+			local nowF = os.clock()
+			if nowF - lastFindAt > 0.1 then
+				lastFindAt = nowF
+				pullTarget = findBestHead()
+			end
+		end
 
-    -- standing on the head: ride it
-    local function updateStick(hum, hrp, dt, now, grounded)
-        local head = holdHead
-        if not head or not head.Parent then releaseStick() return end
+		if not (airborne and pullTarget and pullTarget.Parent and isAlive(pullTarget.Parent)
+			and settings.PullStrength > 0) then
+			pullMover.Enabled = false
+			return
+		end
 
-        local hh = head.Parent:FindFirstChildOfClass("Humanoid")
-        if not hh or hh.Health <= 0 then releaseStick() return end
+		-- already on someone's head: the pull is done, stickiness takes over
+		if stickModel or getStandingCharacter() then
+			pullTarget = nil
+			pullMover.Enabled = false
+			return
+		end
 
-        -- you moved: get off
-        if hum.MoveDirection.Magnitude > 0.2 then releaseStick() return end
+		local head = pullTarget
+		local vel = root.AssemblyLinearVelocity
+		local g = workspace.Gravity
 
-        -- slid or fell off (checked against the head itself, not FloorMaterial)
-        if headUnderFeet(hum, hrp) == head then
-            airSince = 0
-        elseif airSince == 0 then
-            airSince = now
-        elseif now - airSince > 0.3 then
-            releaseStick()
-            return
-        end
+		local standY = head.Position.Y + head.Size.Y / 2 + legLength()
+		local dy = standY - root.Position.Y
 
-        local feetY = hrp.Position.Y - legLength(hum, hrp)
-        local gap = feetY - (head.Position.Y + head.Size.Y / 2)
-        if gap > 8 or gap < -4 then releaseStick() return end
+		-- too high above their head: don't pull yet (kicks in as you fall into range)
+		if -dy > CFG.MaxPullHeight then
+			pullMover.Enabled = false
+			return
+		end
 
-        local follow = headVel(head)
-        if follow.Magnitude > 260 then releaseStick() return end
+		local disc = vel.Y * vel.Y - 2 * g * dy
+		local t
+		if disc >= 0 then
+			t = (vel.Y + math.sqrt(disc)) / g
+		else
+			t = math.max(vel.Y / g, 0) + 0.1
+		end
+		t = t * (1 - CFG.FastArrive * settings.PullStrength)
+		t = math.max(t, 0.05)
 
-        local s = math.clamp(stickyStickiness / 100, 0, 1)
-        local pos = hrp.Position
+		local headVel = measureVel(head)
+		local aim = head.Position + Vector3.new(headVel.X, 0, headVel.Z) * t
+		local flat = Vector3.new(aim.X - root.Position.X, 0, aim.Z - root.Position.Z)
 
-        if STICKY_LEGIT then
-            -- ride the head with velocity only: match its motion, ease toward its centre
-            local err = flat(head.Position) - flat(pos)
-            if err.Magnitude > 3 then releaseStick() return end
-            if err.Magnitude < 0.15 then err = Vector3.zero end -- deadzone, no jitter
+		local needed = flat / t + Vector3.new(headVel.X, 0, headVel.Z) * 0.5
+		local capSpeed = math.max(CFG.MaxPullSpeed, headVel.Magnitude * 1.3 + 10)
+		if needed.Magnitude > capSpeed then
+			needed = needed.Unit * capSpeed
+		end
 
-            local want = follow + err * (2 + 14 * s * s)
-            local mine = flat(hrp.AssemblyLinearVelocity)
-            local delta = want - mine
-            local maxDv = (80 + 200 * s) * dt
-            if delta.Magnitude > maxDv then delta = delta.Unit * maxDv end
-            local nv = mine + delta
-            hrp.AssemblyLinearVelocity = Vector3.new(nv.X, hrp.AssemblyLinearVelocity.Y, nv.Z)
-        else
-            -- hard lock
-            local alpha = 1 - (1 - s * s) ^ (dt * 60)
+		-- pull strength = how much it bends your path toward their head:
+		-- 100% = straight at the head, 50% = halfway, 1% = barely changes where you were going
+		local ps = math.clamp(settings.PullStrength, 0, 1)
+		local myFlat = Vector3.new(vel.X, 0, vel.Z)
+		local aimVel = myFlat:Lerp(needed, ps)
 
-            holdOffset = holdOffset * (1 - math.clamp(dt * 2 * s, 0, 1))
-            if holdOffset.Magnitude > MAX_HEAD_OFFSET then
-                holdOffset = holdOffset.Unit * MAX_HEAD_OFFSET
-            end
+		pullMover.PlaneVelocity = Vector2.new(aimVel.X, aimVel.Z)
+		pullMover.MaxForce = root.AssemblyMass * CFG.PullForce * ps * ps
+		pullMover.Enabled = true
+	end
 
-            local goal = head.Position + holdOffset
-            local newPos = Vector3.new(
-                pos.X + (goal.X - pos.X) * alpha,
-                pos.Y,
-                pos.Z + (goal.Z - pos.Z) * alpha
-            )
-            hrp.CFrame = CFrame.new(newPos) * (hrp.CFrame - hrp.CFrame.Position)
+	local function updateStick(dt, isMoving)
+		if settings.Stickiness <= 0 or jumpedOff or not stickArmed then
+			releaseStick()
+			return
+		end
 
-            local mine = hrp.AssemblyLinearVelocity
-            local matched = flat(mine):Lerp(follow, alpha)
-            hrp.AssemblyLinearVelocity = Vector3.new(matched.X, mine.Y, matched.Z)
-        end
-    end
+		local now = os.clock()
+		local under = getStandingCharacter()
 
-    track(UserInputService.JumpRequest:Connect(function()
-        local now = os.clock()
-        lastJumpReq = now
-        if holdHead then
-            -- jumping off: don't get pulled straight back onto the same head
-            ignoreHead, ignoreUntil = holdHead, now + 1.0
-            holdHead = nil
-            airSince = 0
-        end
-    end))
+		if under then
+			if under ~= stickModel then
+				releaseStick()
+				stickModel = under
+			end
+			lastContact = now
+		elseif stickModel then
+			-- infinite grace: never times out, only lets go if they die
+			-- (or you leave the height window below)
+			if not isAlive(stickModel) then
+				releaseStick()
+				return
+			end
+		else
+			return
+		end
 
-    track(RunService.Heartbeat:Connect(guarded("sticky", function(dt)
-        if not STICKY_ENABLED then
-            if holdHead or armed then clearState() end
-            return
-        end
+		-- only follow while your feet are between just under the top of their head
+		-- and 5 studs above it
+		local theirHeadPart = stickModel:FindFirstChild("Head")
+		if theirHeadPart then
+			local headTop = theirHeadPart.Position.Y + theirHeadPart.Size.Y / 2
+			local feet = root.Position.Y - legLength()
+			local gap = feet - headTop
+			if gap > CFG.MaxFollowAbove or gap < -CFG.MaxFollowBelow then
+				releaseStick()
+				return
+			end
+		end
 
-        local hum, hrp = getHumanoid(), getHRP()
-        if not hum or not hrp or hum.Health <= 0 then
-            clearState()
-            return
-        end
+		local yawCF, theirYaw = headYawCFrame(stickModel)
+		if not yawCF then
+			releaseStick()
+			return
+		end
 
-        dt = math.min(dt, 0.1) -- a lag spike must never cause a big jump
-        local now = os.clock()
-        local grounded = hum.FloorMaterial ~= Enum.Material.Air
+		if isMoving then
+			-- you're walking: don't hold you in place
+			stickMover.Enabled = false
+			holdingLastFrame = false
+			if not under then
+				-- walked off their head on purpose: let go
+				releaseStick()
+				stickArmed = false
+				return
+			end
+			-- still on their head: remember your new spot so it holds you there when you stop
+			local rel = yawCF:PointToObjectSpace(root.Position)
+			stickOffset = Vector3.new(rel.X, 0, rel.Z)
+			lastTheirYaw = theirYaw
+			return
+		end
 
-        if holdHead then
-            updateStick(hum, hrp, dt, now, grounded)
-            return
-        end
+		if not stickOffset then
+			local rel = yawCF:PointToObjectSpace(root.Position)
+			stickOffset = Vector3.new(rel.X, 0, rel.Z)
+		end
 
-        -- landing on a head works even while Roblox still reports "falling"
-        if armed and now - armedAt > 0.12 and hrp.AssemblyLinearVelocity.Y <= 1 then
-            local under = headUnderFeet(hum, hrp)
-            if under then
-                armed = false
-                pullTarget = nil
-                landedAt = 0
-                latch(under, hrp)
-                return
-            end
-        end
+		stickOffset = stickOffset * (1 - math.clamp(dt * CFG.CenterPull * settings.Stickiness, 0, 1))
+		-- keep you over their HEAD, not their shoulder/torso (eased in, not snapped)
+		if stickOffset.Magnitude > CFG.MaxHeadOffset then
+			local newMag = math.max(CFG.MaxHeadOffset, stickOffset.Magnitude - 8 * dt)
+			stickOffset = stickOffset.Unit * newMag
+		end
 
-        if not grounded then
-            landedAt = 0
-            if not armed and now - lastJumpReq <= 0.6 and now - lastRelease > RELEASE_COOLDOWN then
-                armed, armedAt = true, now
-                pullTarget = nil
-                -- legit: a short human reaction delay before steering starts
-                pullAt = now + (STICKY_LEGIT and (0.03 + math.random() * 0.05) or 0)
-            end
-            if armed then
-                if now - armedAt > ARM_WINDOW then
-                    armed = false
-                    pullTarget = nil
-                elseif now >= pullAt then
-                    updatePull(hum, hrp, dt, now)
-                end
-            end
-        elseif armed then
-            -- landed: latch onto a head under your feet (short grace for floor flicker)
-            if landedAt == 0 then landedAt = now end
-            local head = headUnderFeet(hum, hrp)
-            if head then
-                armed = false
-                pullTarget = nil
-                landedAt = 0
-                latch(head, hrp)
-            elseif now - landedAt > LATCH_GRACE then
-                armed = false
-                pullTarget = nil
-                landedAt = 0
-            end
-        end
-    end)))
+		-- carry you by moving your position with their head, and give you exactly their
+		-- sideways speed, so relative to their head you're standing still (not walking)
+		stickMover.Enabled = false
+		local target = yawCF:PointToWorldSpace(stickOffset)
+		local cur = root.Position
+		local goal = Vector3.new(target.X, cur.Y, target.Z)
+		-- stickiness = how fast it re-corrects you back over their head:
+		-- 100% = held exactly, 50% = firm but soft, ~5-10% = barely holds, easy to fall off
+		local s = math.clamp(settings.Stickiness, 0, 1)
+		local perFrame = s * s -- strength per frame at 60 fps
+		local alpha = 1 - (1 - perFrame) ^ (dt * 60) -- same feel at any fps
+		local newPos = cur:Lerp(goal, alpha)
+		root.CFrame = CFrame.new(newPos) * root.CFrame.Rotation
+		local theirHead = stickModel:FindFirstChild("Head")
+		local tv = theirHead and measureVel(theirHead) or Vector3.zero
+		local v = root.AssemblyLinearVelocity
+		if not holdingLastFrame then
+			-- just started holding you (landed, or stopped walking): drop your leftover
+			-- walking speed so you're not moving relative to them (not counted as walking)
+			v = Vector3.new(tv.X, v.Y, tv.Z)
+			holdingLastFrame = true
+		end
+		-- only partly take on their speed at low stickiness, so you can slide off
+		local flatV = Vector3.new(v.X, 0, v.Z):Lerp(Vector3.new(tv.X, 0, tv.Z), alpha)
+		root.AssemblyLinearVelocity = Vector3.new(flatV.X, v.Y, flatV.Z)
+
+		lastTheirYaw = theirYaw
+	end
+
+	local function step(dt)
+		if not (character and humanoid and root and pullMover and stickMover and humanoid.Health > 0) then
+			return
+		end
+
+		local moveDir = humanoid.MoveDirection
+		local isMoving = moveDir.Magnitude > CFG.MoveThreshold
+		local state = humanoid:GetState()
+		local airborne = state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall
+
+		if stickyOn then
+			updatePull(airborne, isMoving, moveDir)
+			updateStick(dt, isMoving)
+		else
+			pullTarget = nil
+			pullMover.Enabled = false
+			releaseStick()
+		end
+
+		-- back on normal ground (not a head): need a new jump before it sticks again
+		if stickArmed and not airborne and not stickModel and not getStandingCharacter()
+			and os.clock() - lastJumpRequest > 0.5 then
+			stickArmed = false
+		end
+
+		-- count as landed once you're on the ground, or on someone's head and no longer rising
+		-- (Roblox often still says "falling" while you're standing on a head)
+		if jumpedOff and (not airborne
+			or (getStandingCharacter() and root.AssemblyLinearVelocity.Y <= 0.5)) then
+			jumpedOff = false
+		end
+	end
+
+	local function start()
+		if running then return end
+		running = true
+		table.insert(conns, player.CharacterAdded:Connect(onCharacterAdded))
+		table.insert(conns, RunService.Heartbeat:Connect(step))
+		table.insert(conns, UserInputService.JumpRequest:Connect(function()
+			lastJumpRequest = os.clock()
+			stickArmed = true
+		end))
+		if player.Character then
+			task.spawn(onCharacterAdded, player.Character)
+		end
+	end
+
+	local function stop()
+		running = false
+		for _, c in ipairs(conns) do c:Disconnect() end
+		table.clear(conns)
+		cleanupCharacter()
+	end
+
+	local function refresh()
+		if stickyOn then start() else stop() end
+	end
+
+	function HeadHop.EnableSticky()
+		stickyOn = true
+		refresh()
+	end
+	function HeadHop.DisableSticky()
+		stickyOn = false
+		pullTarget = nil
+		if pullMover then pullMover.Enabled = false end
+		releaseStick()
+		refresh()
+	end
+
+	function HeadHop.IsLocked()
+		return stickModel ~= nil
+	end
+end
+
+-- hooks for the menu toggle, the HUD and unload
+function FX.stickyOn(on)
+	if on then HeadHop.EnableSticky() else HeadHop.DisableSticky() end
+end
+function FX.stickyLocked()
+	return HeadHop.IsLocked()
+end
 end)
 
 -------------------------------------------------
@@ -1407,9 +1715,14 @@ end)
 -------------------------------------------------
 local UI = {}
 local registry = {}
+local binds = {}
+local listening = nil
+local defaultsSnapshot = {}
 local pageRows = {}
 local P = {}
 local tabs = {}
+local tabOrder = {}
+local focusPage
 local activeTab = nil
 local orderCounter = 0
 local menuOpen = false
@@ -1734,10 +2047,21 @@ local function createTab(name, sub)
     p.PaddingRight = UDim.new(0, 8)
     p.PaddingBottom = UDim.new(0, 10)
 
-    pageRows[page] = {}
-    tabs[name] = {btn = btn, bar = bar, label = label, page = page, sub = sub}
+    local dot = Instance.new("Frame")
+    dot.AnchorPoint = Vector2.new(1, 0.5)
+    dot.Position = UDim2.new(1, -12, 0.5, 0)
+    dot.Size = UDim2.fromOffset(7, 7)
+    dot.BorderSizePixel = 0
+    dot.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    dot.Visible = false
+    dot.Parent = btn
+    Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
 
-    btn.MouseButton1Click:Connect(function() selectTab(name) end)
+    pageRows[page] = {}
+    table.insert(tabOrder, name)
+    tabs[name] = {btn = btn, bar = bar, label = label, page = page, sub = sub, dot = dot}
+
+    btn.Activated:Connect(function() selectTab(name) end)
     btn.MouseEnter:Connect(function()
         if activeTab ~= name then
             TweenService:Create(btn, HOVER_TWEEN, {BackgroundTransparency = 0.6}):Play()
@@ -1881,7 +2205,7 @@ function UI.toggle(page, name, desc, state, onChange, id)
             toast(name .. ": " .. (state and "ON" or "OFF"), state and "good" or "bad")
         end
     end
-    switch.MouseButton1Click:Connect(function() obj.set(not state) end)
+    switch.Activated:Connect(function() obj.set(not state) end)
 
     if id then
         registry[id] = {
@@ -1915,7 +2239,7 @@ function UI.button(page, name, desc, onRun, buttonText, id)
     run.MouseLeave:Connect(function()
         TweenService:Create(run, HOVER_TWEEN, {BackgroundTransparency = 0}):Play()
     end)
-    run.MouseButton1Click:Connect(onRun)
+    run.Activated:Connect(onRun)
 end
 
 function UI.slider(page, name, minV, maxV, default, decimals, onChange, id)
@@ -2027,6 +2351,40 @@ function UI.slider(page, name, minV, maxV, default, decimals, onChange, id)
         end
     end))
 
+    -- controller: select the slider, then D-Pad left / right changes it (hold to repeat)
+    do
+        local selected, heldDir, token = false, 0, 0
+        local step = math.max((maxV - minV) / 40, 1 / mult)
+        hit.SelectionBehaviorLeft = Enum.SelectionBehavior.Stop
+        hit.SelectionBehaviorRight = Enum.SelectionBehavior.Stop
+        valBox.Selectable = false
+        hit.SelectionGained:Connect(function() selected = true end)
+        hit.SelectionLost:Connect(function() selected, heldDir = false, 0 end)
+        track(UserInputService.InputBegan:Connect(function(input)
+            if not selected then return end
+            local dir = 0
+            if input.KeyCode == Enum.KeyCode.DPadLeft then dir = -1
+            elseif input.KeyCode == Enum.KeyCode.DPadRight then dir = 1 end
+            if dir == 0 then return end
+            heldDir = dir
+            token = token + 1
+            local my = token
+            setValue(value + dir * step)
+            task.spawn(function()
+                task.wait(0.35)
+                while alive and selected and heldDir == dir and token == my do
+                    setValue(value + dir * step)
+                    task.wait(0.06)
+                end
+            end)
+        end))
+        track(UserInputService.InputEnded:Connect(function(input)
+            if input.KeyCode == Enum.KeyCode.DPadLeft or input.KeyCode == Enum.KeyCode.DPadRight then
+                heldDir = 0
+            end
+        end))
+    end
+
     if id then
         registry[id] = {
             get = function() return value end,
@@ -2087,6 +2445,79 @@ function UI.input(page, name, default, onSet, id, placeholder)
     return box
 end
 
+local function keyText(k)
+    return k and k.Name or "None"
+end
+
+-- a row with a key chip: click it, then press a key or controller button (Esc clears)
+function UI.keybind(page, name, desc, onPress, id)
+    local hasDesc = desc ~= nil and desc ~= ""
+    local row = newRow(page, hasDesc and 54 or 42, name .. " " .. (desc or ""))
+    makeLabels(row, name, desc, 130)
+    local bind = {key = nil, action = onPress}
+
+    local chip = Instance.new("TextButton")
+    chip.AnchorPoint = Vector2.new(1, 0.5)
+    chip.Position = UDim2.new(1, -12, 0.5, 0)
+    chip.Size = UDim2.fromOffset(100, 26)
+    chip.BackgroundColor3 = C.bg
+    chip.Text = keyText(nil)
+    chip.TextColor3 = C.sub
+    chip.Font = Enum.Font.GothamMedium
+    chip.TextSize = 12
+    chip.TextTruncate = Enum.TextTruncate.AtEnd
+    chip.AutoButtonColor = false
+    chip.Parent = row
+    Instance.new("UICorner", chip).CornerRadius = UDim.new(0, 6)
+    local st = Instance.new("UIStroke", chip)
+    st.Color = C.stroke
+    st.Thickness = 1
+    addHover(chip, C.bg, C.hover)
+    bind.chip = chip
+
+    chip.Activated:Connect(function()
+        if listening then
+            listening.chip.Text = keyText(listening.key)
+            listening.chip.TextColor3 = C.sub
+        end
+        chip.Text = "press a key"
+        chip.TextColor3 = accent
+        listening = bind
+    end)
+    table.insert(binds, bind)
+
+    if id then
+        registry[id] = {
+            get = function() return bind.key and bind.key.Name or "" end,
+            set = function(v)
+                local ok, k = pcall(function() return Enum.KeyCode[tostring(v)] end)
+                bind.key = (ok and k and k ~= Enum.KeyCode.Unknown) and k or nil
+                chip.Text = keyText(bind.key)
+            end,
+        }
+    end
+    return bind
+end
+
+-- white outline on whatever the controller has selected
+local function skinSelection(root)
+    for _, d in ipairs(root:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("TextBox")) and not d:GetAttribute("KSkin") then
+            d:SetAttribute("KSkin", true)
+            local f = Instance.new("Frame")
+            f.BackgroundTransparency = 1
+            f.BorderSizePixel = 0
+            f.Position = UDim2.fromOffset(-3, -3)
+            f.Size = UDim2.new(1, 6, 1, 6)
+            local st = Instance.new("UIStroke", f)
+            st.Color = Color3.fromRGB(255, 255, 255)
+            st.Thickness = 2
+            Instance.new("UICorner", f).CornerRadius = UDim.new(0, 10)
+            d.SelectionImageObject = f
+        end
+    end
+end
+
 -------------------------------------------------
 -- OPEN / CLOSE / MINIMIZE
 -------------------------------------------------
@@ -2099,12 +2530,19 @@ local function openGui()
     TweenService:Create(winScale, TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
         {Scale = uiScale}):Play()
     TweenService:Create(win, TweenInfo.new(0.25), {GroupTransparency = 0}):Play()
+    if UserInputService.GamepadEnabled and tostring(UserInputService.LastInputType):find("Gamepad") then
+        task.delay(0.08, function()
+            if menuOpen and focusPage then focusPage(activeTab) end
+        end)
+    end
 end
 
 local function closeGui()
     closeToken = closeToken + 1
     local my = closeToken
     menuOpen = false
+    local sel = GuiService.SelectedObject
+    if sel and sel:IsDescendantOf(mainGui) then GuiService.SelectedObject = nil end
     TweenService:Create(winScale, TweenInfo.new(0.18, Enum.EasingStyle.Sine, Enum.EasingDirection.In),
         {Scale = uiScale * 0.92}):Play()
     local t = TweenService:Create(win, TweenInfo.new(0.18), {GroupTransparency = 1})
@@ -2118,8 +2556,8 @@ local function toggleGui()
     if menuOpen then closeGui() else openGui() end
 end
 
-closeBtn.MouseButton1Click:Connect(closeGui)
-minBtn.MouseButton1Click:Connect(function()
+closeBtn.Activated:Connect(closeGui)
+minBtn.Activated:Connect(function()
     minimized = not minimized
     if minimized then
         body.Visible = false
@@ -2165,6 +2603,7 @@ openBtn.Text = "K"
 openBtn.Font = Enum.Font.GothamBold
 openBtn.TextSize = 20
 openBtn.AutoButtonColor = false
+openBtn.Selectable = false
 openBtn.Parent = overlayGui
 Instance.new("UICorner", openBtn).CornerRadius = UDim.new(1, 0)
 paint(openBtn, "TextColor3")
@@ -2198,7 +2637,7 @@ do
             pressed = false
         end
     end))
-    openBtn.MouseButton1Click:Connect(function()
+    openBtn.Activated:Connect(function()
         if moved then moved = false return end
         toggleGui()
     end)
@@ -2216,35 +2655,34 @@ P.settings = createTab("Settings", "Interface and utilities")
 P.cfg = createTab("Configs", "Save and load your settings")
 
 -- BALL
-local statusLabel = UI.info(P.ball, "Ball: searching", 36)
 
 UI.section(P.ball, "Ball TP")
-UI.toggle(P.ball, "Ball TP", "Pulls the ball into your hand, even out of other hands", BALLTP_ENABLED,
+UI.toggle(P.ball, "Ball TP", "Eases the football into your hand when it is close", BALLTP_ENABLED,
     function(s) BALLTP_ENABLED = s end, "ballTp")
-UI.slider(P.ball, "Reach (studs)", 3, 40, ballTpReach, 0, function(v) ballTpReach = v end, "ballTpReach")
-UI.slider(P.ball, "Strength (1 - 100)", 1, 100, ballTpStrength, 0, function(v) ballTpStrength = v end, "ballTpStrength")
-UI.toggle(P.ball, "Air Balls Only", "Loose balls only count while they are in the air", BALLTP_AIR,
-    function(s) BALLTP_AIR = s end, "ballTpAir")
-UI.section(P.ball, "Pull Ball In")
-UI.toggle(P.ball, "Pull Ball In", "Nudges the ball toward you (needs client physics)", BALLPULL_ENABLED,
+UI.section(P.ball, "Ball Hitbox")
+UI.toggle(P.ball, "Catch Box", "A bigger catch area: any part of you inside the box pulls the football into your hand", HITBOX_ENABLED,
     function(s)
-        BALLPULL_ENABLED = s
-        if s then boostSimRadius() end
-    end, "ballPull")
-UI.slider(P.ball, "Pull Range (studs)", 3, 40, ballPullRange, 0, function(v) ballPullRange = v end, "ballPullRange")
-UI.slider(P.ball, "Pull Strength (1 - 100)", 1, 100, ballPullStrength, 0, function(v) ballPullStrength = v end, "ballPullStrength")
+        HITBOX_ENABLED = s
+        if not s then FX.resetHitbox() end
+    end, "hitbox")
+UI.slider(P.ball, "Box Size (studs)", 3, 40, hitboxSize, 0, function(v) hitboxSize = v end, "hitboxSize")
+UI.toggle(P.ball, "Show Box", "Draws the box around the ball", HITBOX_SHOW,
+    function(s) HITBOX_SHOW = s end, "hitboxShow")
+UI.section(P.ball, "Ball Manipulation")
+UI.toggle(P.ball, "Ball Manipulation", "Faster, flatter throws for balls you throw", BALLMOD_ENABLED,
+    function(s) BALLMOD_ENABLED = s end, "ballMod")
+UI.slider(P.ball, "Throw Speed (x)", 1, 3, throwBoost, 1, function(v) throwBoost = v end, "throwBoost")
+UI.slider(P.ball, "Ball Float (%)", 0, 100, ballFloat, 0, function(v) ballFloat = v end, "ballFloat")
 
 -- REACH
 UI.section(P.reach, "Arm Extender")
-UI.toggle(P.reach, "Arm Extender", "Hold click / R2 to stretch your arm to the ball", ARM_ENABLED,
+UI.toggle(P.reach, "Arm Extender", "Hold click: the football is pulled into your hand from up to Max Reach", ARM_ENABLED,
     function(s)
         ARM_ENABLED = s
         if not s then FX.resetArm() end
     end, "arm")
 UI.slider(P.reach, "Max Reach (studs)", 2, 60, armReach, 0, function(v) armReach = v end, "armReach")
-UI.toggle(P.reach, "Arm Visual", "Off = your arm stays normal, the reach still works", ARM_VISUAL,
-    function(s) ARM_VISUAL = s end, "armVisual")
-UI.slider(P.reach, "Stretch (visual only)", 0.05, 8, armExtension, 2, function(v) armExtension = v end, "armExtension")
+UI.info(P.reach, "Works by moving the football to your hand, the same way Ball TP does.", 40)
 
 -- MOVEMENT
 UI.section(P.move, "Speed")
@@ -2275,19 +2713,25 @@ UI.slider(P.move, "Dive Strength (0 - 50)", 0, 50, diveStrength, 0, function(v)
     diveStrength = v
     FX.updateDive()
 end, "diveStrength")
+UI.section(P.move, "Jump")
+UI.toggle(P.move, "Jump Boost", "Raises your jump power", JUMP_ENABLED,
+    function(s)
+        JUMP_ENABLED = s
+        if not s then FX.resetJump() end
+    end, "jump")
+UI.slider(P.move, "Jump Power (50 = normal)", 50, 250, jumpPower, 0, function(v) jumpPower = v end, "jumpPower")
 
 -- AUTO STICKY
 UI.section(P.sticky, "Auto Sticky")
-UI.toggle(P.sticky, "Auto Sticky", "Jump near a player to steer onto their head", STICKY_ENABLED,
-    function(s) STICKY_ENABLED = s end, "sticky")
-UI.slider(P.sticky, "Pull (0 - 100)", 0, 100, stickyPull, 0, function(v) stickyPull = v end, "stickyPull")
-UI.slider(P.sticky, "Stickiness (0 - 100)", 0, 100, stickyStickiness, 0, function(v) stickyStickiness = v end, "stickyStick")
-UI.slider(P.sticky, "Search Radius (studs)", 3, 30, stickyRadius, 0, function(v) stickyRadius = v end, "stickyRadius")
-UI.section(P.sticky, "Legit")
-UI.toggle(P.sticky, "Legit Mode", "Speed and acceleration capped, no teleporting", STICKY_LEGIT,
-    function(s) STICKY_LEGIT = s end, "stickyLegit")
-UI.slider(P.sticky, "Aim Cone (degrees)", 40, 360, stickyCone, 0, function(v) stickyCone = v end, "stickyCone")
-UI.info(P.sticky, "Move or jump to get off a head. Jumping off will not pull you straight back onto the same player.", 44)
+local stickyToggle = UI.toggle(P.sticky, "Auto Sticky", "Jump near a player to land on their head", STICKY_ENABLED,
+    function(s)
+        STICKY_ENABLED = s
+        FX.stickyOn(s)
+    end, "sticky")
+UI.slider(P.sticky, "Pull Strength", 0, 100, stickyPull, 0, function(v) stickyPull = v end, "stickyPull")
+UI.slider(P.sticky, "Stickiness", 0, 100, stickyStickiness, 0, function(v) stickyStickiness = v end, "stickyStick")
+UI.keybind(P.sticky, "Keybind", "Press it to turn Auto Sticky on or off (keyboard or controller button)",
+    function() stickyToggle.set(not STICKY_ENABLED) end, "stickyKey")
 
 -- PULL VECTOR
 UI.section(P.pull, "Vector Pull")
@@ -2315,11 +2759,20 @@ UI.toggle(P.settings, "Notifications", "Pop-ups when you toggle things", NOTIFY_
     function(s) NOTIFY_ENABLED = s end, "notify")
 UI.toggle(P.settings, "On-Screen HUD", "Active features list in the corner", HUD_ENABLED,
     function(s) HUD_ENABLED = s end, "hud")
-UI.toggle(P.settings, "Show FPS And Ping", "Adds FPS and ping to the HUD", SHOW_FPS,
-    function(s) SHOW_FPS = s end, "showFps")
 UI.section(P.settings, "Utility")
 UI.toggle(P.settings, "Anti AFK", "Stops the idle kick", ANTIAFK_ENABLED,
     function(s) ANTIAFK_ENABLED = s end, "antiAfk")
+UI.button(P.settings, "Reset All Settings", "Puts every slider and toggle back to its default", function()
+    for id, v in pairs(defaultsSnapshot) do
+        local r = registry[id]
+        if r then pcall(r.set, v) end
+    end
+    toast("All settings reset", "warn")
+end, "Reset")
+UI.info(P.settings, "Executor support: touch events "
+    .. (type(firetouchinterest) == "function" and "yes" or "NO (Ball TP and Arm Extender need it)")
+    .. "  |  clipboard " .. (type(setclipboard) == "function" and "yes" or "no")
+    .. "  |  saving " .. (type(writefile) == "function" and "yes" or "no"), 52)
 UI.button(P.settings, "FPS Boost", "Lowers graphics quality", fpsBoost, "Boost", "fps")
 UI.button(P.settings, "Rejoin Server", "Teleports you back into this server", function()
     toast("Rejoining", "warn")
@@ -2334,7 +2787,7 @@ UI.button(P.settings, "Rejoin Server", "Teleports you back into this server", fu
         end
     end)
 end, "Rejoin")
-UI.info(P.settings, "Menu: Right Shift or D-Pad Left. The K button on the left also opens it and can be dragged anywhere.", 40)
+UI.info(P.settings, "PC: Right Shift or the K button. Controller: D-Pad Left or Select opens it; stick or D-Pad moves, A presses, D-Pad left/right changes a slider, L1/R1 switch tabs, B closes.", 64)
 
 -------------------------------------------------
 -- UNLOAD
@@ -2346,13 +2799,19 @@ local function unload()
     STICKY_ENABLED = false
     BOOST_ENABLED = false
     BALLTP_ENABLED = false
-    BALLPULL_ENABLED = false
+    BALLMOD_ENABLED = false
+    HITBOX_ENABLED = false
+    JUMP_ENABLED = false
     clickDown = false
     for _, c in ipairs(conns) do
         pcall(function() c:Disconnect() end)
     end
     conns = {}
     pcall(FX.resetArm)
+    pcall(FX.stickyOn, false)
+    pcall(FX.resetBallTp)
+    pcall(FX.resetHitbox)
+    pcall(FX.resetJump)
     pcall(FX.unhook)
     pcall(FX.resetDive)
     DIVE_ENABLED = false
@@ -2368,6 +2827,15 @@ UI.button(P.settings, "Unload Hub", "Removes the hub completely", unload, "Unloa
 -------------------------------------------------
 -- CONFIGS
 -------------------------------------------------
+registry.ballTpReach = {
+    get = function() return ballTpReach end,
+    set = function(v) v = tonumber(v) if v then ballTpReach = math.clamp(v, 3, 40) end end,
+}
+registry.ballTpStrength = {
+    get = function() return ballTpStrength end,
+    set = function(v) v = tonumber(v) if v then ballTpStrength = math.clamp(v, 1, 100) end end,
+}
+
 local CFG = {}
 do
     local CONFIG_DIR = "KashyyHub"
@@ -2521,6 +2989,24 @@ do
         cfgBox.Text = cfgName
     end, nil, "name")
 
+    -- presets: values only, your toggles stay exactly as they are
+    local PRESETS = {
+        Legit = {ballTpReach = 12, ballTpStrength = 35, hitboxSize = 6, armReach = 10, throwBoost = 1.15,
+            ballFloat = 15, stickyPull = 35, stickyStick = 60, jumpPower = 60},
+        Blatant = {ballTpReach = 40, ballTpStrength = 100, hitboxSize = 20, armReach = 50, throwBoost = 2,
+            ballFloat = 70, stickyPull = 100, stickyStick = 100, jumpPower = 120},
+    }
+    local function applyPreset(name)
+        for id, v in pairs(PRESETS[name]) do
+            local r = registry[id]
+            if r then pcall(r.set, v) end
+        end
+        toast(name .. " preset loaded", "good")
+    end
+    UI.section(P.cfg, "Presets")
+    UI.button(P.cfg, "Legit Preset", "Low, hard-to-notice values (toggles stay as they are)", function() applyPreset("Legit") end, "Load")
+    UI.button(P.cfg, "Blatant Preset", "Maximum-strength values (toggles stay as they are)", function() applyPreset("Blatant") end, "Load")
+
     UI.section(P.cfg, "Actions")
     UI.button(P.cfg, "Save Config", nil, function() saveConfig(cfgName) end, "Save")
     UI.button(P.cfg, "Load Config", nil, function() loadConfig(cfgName) end, "Load")
@@ -2595,19 +3081,22 @@ do
             btn.Parent = row
             Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
             addHover(btn, C.hover, C.off)
-            btn.MouseButton1Click:Connect(function()
+            btn.Activated:Connect(function()
                 cfgName = n
                 cfgBox.Text = n
                 loadConfig(n)
             end)
         end
+        skinSelection(listHolder)
     end
 
     refreshList()
+    skinSelection(win)
     selectTab("Ball")
 
     -- auto-load config on start (runs once everything above exists)
     function CFG.start()
+        for id, r in pairs(registry) do defaultsSnapshot[id] = r.get() end
         local autoName = getAutoload()
         if autoName and loadConfig(autoName, true) then
             cfgName = autoName
@@ -2641,15 +3130,15 @@ task.spawn(function()
             local fpsText = math.floor(HUD.fps + 0.5) .. " fps  |  " .. getPing() .. " ms"
             HUD.stat.Text = fpsText
 
-            local ball = getFootball()
-            local hrp = getHRP()
-            if ball then
-                local dist = hrp and math.floor((ball.Position - hrp.Position).Magnitude) or 0
-                statusLabel.Text = "Ball: " .. ball.Name .. "  -  " .. dist .. " studs"
-                statusLabel.TextColor3 = C.good
-            else
-                statusLabel.Text = "No loose football found"
-                statusLabel.TextColor3 = C.bad
+            local running = {
+                ["Ball"] = BALLTP_ENABLED or HITBOX_ENABLED or BALLMOD_ENABLED,
+                ["Reach"] = ARM_ENABLED,
+                ["Movement"] = SPEED_ENABLED or BOOST_ENABLED or DIVE_ENABLED or JUMP_ENABLED,
+                ["Auto Sticky"] = STICKY_ENABLED,
+                ["Pull Vector"] = PULL_ENABLED and (PULL_ALWAYS or PULL_CLICK),
+            }
+            for tabName, t in pairs(tabs) do
+                if t.dot then t.dot.Visible = running[tabName] == true end
             end
 
             if HUD_ENABLED then
@@ -2658,7 +3147,8 @@ task.spawn(function()
                 local function add(t) table.insert(lines, dot .. t) end
                 if STICKY_ENABLED then add("Auto Sticky" .. (FX.stickyLocked() and "  (locked)" or "")) end
                 if BALLTP_ENABLED then add("Ball TP") end
-                if BALLPULL_ENABLED then add("Pull Ball In") end
+                if HITBOX_ENABLED then add("Catch Box " .. hitboxSize) end
+                if BALLMOD_ENABLED then add("Ball Manipulation") end
                 if ARM_ENABLED then add("Arm Extender") end
                 if BOOST_ENABLED then add("Boost " .. boostStrength) end
                 if DIVE_ENABLED then add("Dive Boost " .. diveStrength) end
@@ -2666,6 +3156,7 @@ task.spawn(function()
                     add("Vector Pull" .. (PULL_ALWAYS and "  (always)" or ""))
                 end
                 if SPEED_ENABLED then add("Speed " .. loopSpeed) end
+                if JUMP_ENABLED then add("Jump Boost " .. jumpPower) end
 
                 HUD.sub.Text = fpsText
                 HUD.sub.Visible = SHOW_FPS
@@ -2686,16 +3177,86 @@ end)
 -------------------------------------------------
 -- INPUT
 -------------------------------------------------
-track(UserInputService.InputBegan:Connect(function(input, gp)
-    -- menu key: Right Shift (keyboard) / D-Pad Left (controller)
-    if input.KeyCode == Enum.KeyCode.RightShift or input.KeyCode == Enum.KeyCode.DPadLeft then
-        if not UserInputService:GetFocusedTextBox() then
-            toggleGui()
+-- controller: tab switching and focus
+focusPage = function(name)
+    local t = tabs[name]
+    if not t or not UserInputService.GamepadEnabled then return end
+    for _, d in ipairs(t.page:GetDescendants()) do
+        if d:IsA("GuiButton") and d.Selectable and d.Visible then
+            GuiService.SelectedObject = d
             return
         end
     end
+end
+
+local function cycleTab(dir)
+    local idx = 1
+    for i, n in ipairs(tabOrder) do
+        if n == activeTab then idx = i end
+    end
+    idx = ((idx - 1 + dir) % #tabOrder) + 1
+    selectTab(tabOrder[idx])
+    focusPage(tabOrder[idx])
+end
+
+track(UserInputService.InputBegan:Connect(function(input, gp)
+    local kc = input.KeyCode
+
+    -- rebinding: the next key or controller button becomes the bind (Esc clears it)
+    if listening then
+        local isKey = input.UserInputType == Enum.UserInputType.Keyboard
+            or tostring(input.UserInputType):find("Gamepad")
+        if isKey and kc ~= Enum.KeyCode.Unknown then
+            if kc == Enum.KeyCode.RightShift or kc == Enum.KeyCode.ButtonSelect or kc == Enum.KeyCode.DPadLeft then
+                toast("That button opens the menu", "bad")
+                return
+            end
+            local l = listening
+            listening = nil
+            l.key = (kc ~= Enum.KeyCode.Escape) and kc or nil
+            l.chip.Text = keyText(l.key)
+            l.chip.TextColor3 = C.sub
+        end
+        return
+    end
+
+    if not UserInputService:GetFocusedTextBox() then
+        if kc == Enum.KeyCode.RightShift or kc == Enum.KeyCode.ButtonSelect then
+            toggleGui()
+            return
+        end
+        -- inside the menu the D-Pad moves the selection, so it only opens the menu from the game
+        if kc == Enum.KeyCode.DPadLeft and not menuOpen then
+            openGui()
+            return
+        end
+        if menuOpen and kc == Enum.KeyCode.ButtonB then
+            closeGui()
+            return
+        end
+        if menuOpen and (kc == Enum.KeyCode.ButtonL1 or kc == Enum.KeyCode.ButtonR1) then
+            cycleTab(kc == Enum.KeyCode.ButtonR1 and 1 or -1)
+            return
+        end
+    end
+
+    -- your own keybinds (Auto Sticky on/off)
+    if kc ~= Enum.KeyCode.Unknown and not UserInputService:GetFocusedTextBox() then
+        for _, b in ipairs(binds) do
+            if b.key and kc == b.key then
+                b.action()
+                return
+            end
+        end
+    end
+
+    -- R2 counts even when the game already used it (controller catches are usually bound by the game)
+    if kc == Enum.KeyCode.ButtonR2 and not menuOpen then
+        clickDown = true
+        return
+    end
     if gp then return end
-    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.KeyCode == Enum.KeyCode.ButtonR2 then
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and not menuOpen then
         clickDown = true
     end
 end))
