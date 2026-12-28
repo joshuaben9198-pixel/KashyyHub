@@ -1,6 +1,6 @@
 --[[
     Kashyy Hub - Universe Football
-    Menu: Right Shift (keyboard) / D-Pad Left (controller) / K button on the left of the screen.
+    Menu: Right Shift / K button (PC), D-Pad Left or Select (controller). Fully usable with a controller.
     No keybinds for features. Configs tab: save / load / delete settings, plus auto-load on start.
     Re-running the script unloads the old copy first, so you never get doubles.
 ]]
@@ -16,6 +16,7 @@ local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local GuiService = game:GetService("GuiService")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
@@ -54,9 +55,24 @@ local BALLTP_ENABLED = false
 local ballTpReach = 20       -- studs (fixed)
 local ballTpStrength = 60    -- 1 - 100 (fixed)
 
+-- Ball hitbox: a box around the football; any part of you inside it counts as touching the ball
+local HITBOX_ENABLED = false
+local hitboxSize = 10        -- studs (edge of the catch box)
+local HITBOX_SHOW = true     -- draw the box around the ball
+
+-- Ball manipulation: faster, flatter throws for balls you throw
+local BALLMOD_ENABLED = false
+local throwBoost = 1.4       -- 1 - 3 (speed multiplier at release)
+local ballFloat = 40         -- 0 - 100 (% of gravity cancelled in flight)
+
+-- Gravity: how heavy YOU are (the ball and other players are not affected)
+local GRAVITY_ENABLED = false
+local gravityPct = 55        -- % of normal gravity (lower = floaty, higher = heavy)
+
 -- Arm extender: your hands grow (invisibly) while you hold click, so catches register from far away
 local ARM_ENABLED = false
-local armReach = 20          -- how far away the ball can be and still be caught (studs)
+local armReach = 20          -- how far away the ball can be and still be pulled to your hand (studs)
+local ARM_NEED_CLICK = false -- off: works by itself inside Max Reach; on: only while you hold click / R2
 
 -- Boost: launches you upward when you are airborne on top of another player
 local BOOST_ENABLED = false
@@ -636,6 +652,8 @@ FX.updateDive = function() end
 FX.resetDive = function() end
 FX.stickyLocked = function() return false end
 FX.resetBallTp = function() end
+FX.resetHitbox = function() end
+FX.resetGravity = function() end
 FX.stickyOn = function() end
 
 -- runs a feature block; if it errors, the rest of the hub still loads and you get a warning
@@ -647,9 +665,13 @@ local function section(name, fn)
 end
 
 -------------------------------------------------
--- BALL TP (the Wave-style pull you were using, made gentler and less obvious)
--- A football inside Reach is eased toward your hand: it curves in instead of homing, and the
--- speed follows the Strength slider. A ball in another player's hands is only reached for.
+-- BALL CONTROL (Ball TP + Arm Extender + Catch Box)
+-- Only things that REPLICATE count on the server: your position, and the ball's position while you
+-- own it. So all three features work the way Ball TP does, by moving the ball to your hand.
+--   Ball TP       a ball inside Reach is eased to your hand (gentle, curves in)
+--   Arm Extender  the ball inside Max Reach is pulled to your hand fast (optionally only while you hold click)
+--   Catch Box     any part of you inside the box around the ball: it is pulled to your hand fast
+-- A ball in another player's hands is only reached for (touch events), never dragged.
 -------------------------------------------------
 section("ballTp", function()
     local GROUP = "BallTPPull"
@@ -703,9 +725,25 @@ section("ballTp", function()
         pcall(function() ball.CanCollide = false end)
     end
 
+    -- is any part of you inside the catch box around the ball?
+    local function boxHasYou(char, ball)
+        local half = math.clamp(hitboxSize, 2, 60) / 2
+        for _, name in ipairs(CATCH_PARTS) do
+            local p = char:FindFirstChild(name)
+            if p and p:IsA("BasePart") then
+                local rel = p.Position - ball.Position
+                local reach = half + math.max(p.Size.X, p.Size.Y, p.Size.Z) / 2
+                if math.abs(rel.X) <= reach and math.abs(rel.Y) <= reach and math.abs(rel.Z) <= reach then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
     local lastTouch = 0
     track(RunService.Heartbeat:Connect(guarded("ballTp", function(dt)
-        if not BALLTP_ENABLED then
+        if not (BALLTP_ENABLED or HITBOX_ENABLED or ARM_ENABLED) then
             if prepared then restore() end
             return
         end
@@ -721,20 +759,25 @@ section("ballTp", function()
             return
         end
 
-        -- aim point: just in front of you, around hand height
+        -- aim point: your right hand
         local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm")
         local target = hand and (hand.Position + hrp.CFrame.LookVector * 0.5)
             or (hrp.Position + hrp.CFrame.LookVector * 1.3 + Vector3.new(0, 1.1, 0))
         local toTarget = target - ball.Position
         local d = toTarget.Magnitude
-        if d > ballTpReach then
+
+        -- who is asking for the ball?
+        local snap = (ARM_ENABLED and (clickDown or not ARM_NEED_CLICK) and d <= armReach)
+            or (HITBOX_ENABLED and boxHasYou(char, ball))
+        local ease = BALLTP_ENABLED and d <= ballTpReach
+        if not snap and not ease then
             if prepared == ball then restore() end
             return
         end
 
         local now = os.clock()
         local function touch()
-            if now - lastTouch >= 0.06 then
+            if now - lastTouch >= 0.05 then
                 lastTouch = now
                 touchBall(ball)
             end
@@ -758,13 +801,19 @@ section("ballTp", function()
             return
         end
 
+        if snap then
+            -- Arm Extender / Catch Box: straight at your hand, fast
+            ball.AssemblyLinearVelocity = (toTarget / d) * math.clamp(60 + d * 20, 60, 220)
+            ball.AssemblyAngularVelocity = Vector3.zero
+            if d <= 12 then touch() end
+            return
+        end
+
+        -- Ball TP: gentle, curves in instead of homing
         local strength = math.clamp(ballTpStrength, 1, 100) / 100
-        -- slow far away, a little quicker close in; Strength scales it
         local speed = math.clamp(10 + d * 12, 12, 70) * (0.35 + 1.1 * strength)
         local desired = (toTarget / d) * speed
         desired = Vector3.new(desired.X, math.clamp(desired.Y, -12, 12), desired.Z)
-
-        -- blend with the ball's own motion so it curves toward you
         local alpha = math.clamp(dt * (8 + 16 * strength), 0.05, 0.5)
         ball.AssemblyLinearVelocity = ball.AssemblyLinearVelocity:Lerp(desired, alpha)
         ball.AssemblyAngularVelocity = ball.AssemblyAngularVelocity * 0.8
@@ -773,76 +822,197 @@ section("ballTp", function()
 end)
 
 -------------------------------------------------
--- ARM EXTENDER
--- Hold click with the ball inside Reach: your hands (and arms on R6) grow so the game sees them
--- touching the ball from far away, and they are hidden while grown. Sizes are restored the moment
--- you let go, the ball is out of reach, or you turn it off.
+-- BALL HITBOX (catch box): draws the box around the loose football.
+-- The catching itself happens in Ball Control above (a part of you inside the box pulls the ball in).
 -------------------------------------------------
-section("arm", function()
-    local HAND_NAMES = {"RightHand", "LeftHand", "Right Arm", "Left Arm"}
-    local saved = {}
-    local lastTouch = 0
+section("ballHitbox", function()
+    local boxPart, selBox = nil, nil
 
-    local function restoreAll()
-        for part, o in pairs(saved) do
-            if part.Parent then
-                pcall(function()
-                    part.Size = o.size
-                    part.Massless = o.massless
-                    part.CanCollide = o.canCollide
-                    part.LocalTransparencyModifier = o.ltm
-                end)
+    local function destroyBox()
+        if selBox then pcall(function() selBox:Destroy() end) selBox = nil end
+        if boxPart then pcall(function() boxPart:Destroy() end) boxPart = nil end
+    end
+    function FX.resetHitbox() destroyBox() end
+
+    local function ensureBox()
+        if boxPart and boxPart.Parent then return end
+        destroyBox()
+        boxPart = Instance.new("Part")
+        boxPart.Name = "KashyyCatchBox"
+        boxPart.Anchored = true
+        boxPart.CanCollide = false
+        boxPart.CanQuery = false
+        boxPart.CanTouch = false
+        boxPart.CastShadow = false
+        boxPart.Transparency = 1
+        boxPart.Parent = Workspace.CurrentCamera or Workspace
+
+        selBox = Instance.new("SelectionBox")
+        selBox.Adornee = boxPart
+        selBox.Color3 = Color3.fromRGB(255, 255, 255)
+        selBox.SurfaceColor3 = Color3.fromRGB(255, 255, 255)
+        selBox.LineThickness = 0.04
+        selBox.Parent = boxPart
+    end
+
+    local function showBox(on)
+        if not selBox then return end
+        selBox.Transparency = on and 0 or 1
+        selBox.SurfaceTransparency = on and 0.93 or 1
+    end
+
+    track(RunService.RenderStepped:Connect(guarded("ballHitbox", function()
+        if not HITBOX_ENABLED then
+            if boxPart then destroyBox() end
+            return
+        end
+
+        local char = LocalPlayer.Character
+        local ball = getFootball()
+        if not char or not ball or not ball.Parent then
+            showBox(false)
+            return
+        end
+
+        ensureBox()
+        local edge = math.clamp(hitboxSize, 2, 60)
+        local size = Vector3.new(edge, edge, edge)
+        if boxPart.Size ~= size then boxPart.Size = size end
+        boxPart.CFrame = CFrame.new(ball.Position)
+        showBox(HITBOX_SHOW)
+
+    end)))
+end)
+
+-------------------------------------------------
+-- BALL MANIPULATION
+-- When the ball leaves your hands with real speed (a throw), its speed is multiplied once
+-- (Throw Speed) and a share of gravity is cancelled while it flies (Ball Float), so it travels
+-- faster and flatter. Drops and soft tosses are left alone.
+-------------------------------------------------
+section("ballMod", function()
+    local function scan(container)
+        for _, c in ipairs(container:GetChildren()) do
+            if c:IsA("BasePart") then
+                local n = c.Name:lower()
+                if n == "football" or n == "footballmain" or n == "pigskin" then return c end
+            elseif c:IsA("Tool") or c:IsA("Model") then
+                local h = c:FindFirstChild("Handle")
+                if h and h:IsA("BasePart") and toolBallHandle(h) then return h end
             end
         end
-        saved = {}
+        return nil
     end
-    function FX.resetArm() restoreAll() end
 
-    local function grow(part, edge)
-        local o = saved[part]
-        if not o then
-            o = {size = part.Size, massless = part.Massless, canCollide = part.CanCollide,
-                ltm = part.LocalTransparencyModifier}
-            saved[part] = o
+    -- the ball in your hands: a child of your character or of a hand
+    local function myBall(char)
+        local b = scan(char)
+        if b then return b end
+        for _, name in ipairs({"RightHand", "LeftHand", "Right Arm", "Left Arm"}) do
+            local hand = char:FindFirstChild(name)
+            b = hand and scan(hand)
+            if b then return b end
         end
-        part.Massless = true
-        part.CanCollide = false
-        part.Size = Vector3.new(edge, edge, edge)
-        part.LocalTransparencyModifier = 1
+        return nil
     end
 
-    -- Stepped runs before physics, so the bigger hands are used for this frame's touches
-    track(RunService.Stepped:Connect(guarded("arm", function()
+    local held, thrown, thrownAt, boosted = nil, nil, 0, false
+
+    track(RunService.Heartbeat:Connect(guarded("ballMod", function(dt)
+        if not BALLMOD_ENABLED then
+            held, thrown = nil, nil
+            return
+        end
         local char = LocalPlayer.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        local ball = ARM_ENABLED and clickDown and getAnyBall() or nil
-
-        if not char or not hrp or not ball or ball:IsDescendantOf(char) then
-            if next(saved) then restoreAll() end
-            return
-        end
-
-        local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm") or hrp
-        local d = (ball.Position - hand.Position).Magnitude
-        if d > armReach then
-            if next(saved) then restoreAll() end
-            return
-        end
-
-        local edge = math.clamp(d * 2 + 2, 4, armReach * 2 + 2)
-        for _, name in ipairs(HAND_NAMES) do
-            local part = char:FindFirstChild(name)
-            if part and part:IsA("BasePart") then grow(part, edge) end
-        end
-
+        if not char then return end
         local now = os.clock()
-        if now - lastTouch > 0.05 then
-            lastTouch = now
-            touchBall(ball)
+
+        local mine = myBall(char)
+        if mine then
+            held, thrown = mine, nil
+            return
+        end
+
+        -- the ball just left your hands: that is a throw
+        if held and held.Parent and not held:IsDescendantOf(char) then
+            thrown, thrownAt, boosted = held, now, false
+        end
+        held = nil
+        if not thrown or not thrown.Parent then
+            thrown = nil
+            return
+        end
+
+        local age = now - thrownAt
+        local vel = thrown.AssemblyLinearVelocity
+        if age > 4 or (age > 0.5 and vel.Magnitude < 6) then
+            thrown = nil
+            return
+        end
+
+        if not boosted then
+            if age > 0.03 and vel.Magnitude > 15 then
+                thrown.AssemblyLinearVelocity = vel * math.clamp(throwBoost, 1, 3)
+                boosted = true
+            elseif age > 0.4 then
+                thrown = nil -- it was a drop, not a throw
+            end
+            return
+        end
+
+        if ballFloat > 0 then
+            thrown.AssemblyLinearVelocity = vel + Vector3.new(0, Workspace.Gravity * dt * (math.clamp(ballFloat, 0, 100) / 100), 0)
         end
     end)))
+end)
 
-    track(LocalPlayer.CharacterRemoving:Connect(function() saved = {} end))
+-------------------------------------------------
+-- GRAVITY
+-- A steady force on YOUR character, so only you get lighter or heavier. The ball and other players
+-- keep normal gravity. Under 100% = floaty, higher jumps and slower falls. Over 100% = heavy,
+-- shorter jumps and fast falls. The force follows your mass, so it stays right if you pick things up.
+-------------------------------------------------
+section("gravity", function()
+    local attach, force = nil, nil
+
+    local function destroy()
+        if force then pcall(function() force:Destroy() end) force = nil end
+        if attach then pcall(function() attach:Destroy() end) attach = nil end
+    end
+    function FX.resetGravity()
+        if force then force.Enabled = false end
+    end
+
+    local function build(hrp)
+        destroy()
+        attach = Instance.new("Attachment")
+        attach.Name = "KashyyGravityAttachment"
+        attach.Parent = hrp
+        force = Instance.new("VectorForce")
+        force.Name = "KashyyGravity"
+        force.Attachment0 = attach
+        force.RelativeTo = Enum.ActuatorRelativeTo.World
+        force.ApplyAtCenterOfMass = true
+        force.Force = Vector3.zero
+        force.Enabled = false
+        force.Parent = hrp
+    end
+
+    track(RunService.Heartbeat:Connect(guarded("gravity", function()
+        local hrp = getHRP()
+        if not GRAVITY_ENABLED or not hrp then
+            if force then force.Enabled = false end
+            return
+        end
+        if not force or force.Parent ~= hrp then build(hrp) end
+
+        -- positive = lighter (pushes up), negative = heavier (pushes down)
+        local lift = 1 - math.clamp(gravityPct, 10, 200) / 100
+        force.Force = Vector3.new(0, hrp.AssemblyMass * Workspace.Gravity * lift, 0)
+        force.Enabled = true
+    end)))
+
+    track(LocalPlayer.CharacterAdded:Connect(destroy))
 end)
 
 -------------------------------------------------
@@ -1561,9 +1731,14 @@ end)
 -------------------------------------------------
 local UI = {}
 local registry = {}
+local binds = {}
+local listening = nil
+local defaultsSnapshot = {}
 local pageRows = {}
 local P = {}
 local tabs = {}
+local tabOrder = {}
+local focusPage
 local activeTab = nil
 local orderCounter = 0
 local menuOpen = false
@@ -1888,10 +2063,21 @@ local function createTab(name, sub)
     p.PaddingRight = UDim.new(0, 8)
     p.PaddingBottom = UDim.new(0, 10)
 
-    pageRows[page] = {}
-    tabs[name] = {btn = btn, bar = bar, label = label, page = page, sub = sub}
+    local dot = Instance.new("Frame")
+    dot.AnchorPoint = Vector2.new(1, 0.5)
+    dot.Position = UDim2.new(1, -12, 0.5, 0)
+    dot.Size = UDim2.fromOffset(7, 7)
+    dot.BorderSizePixel = 0
+    dot.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    dot.Visible = false
+    dot.Parent = btn
+    Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
 
-    btn.MouseButton1Click:Connect(function() selectTab(name) end)
+    pageRows[page] = {}
+    table.insert(tabOrder, name)
+    tabs[name] = {btn = btn, bar = bar, label = label, page = page, sub = sub, dot = dot}
+
+    btn.Activated:Connect(function() selectTab(name) end)
     btn.MouseEnter:Connect(function()
         if activeTab ~= name then
             TweenService:Create(btn, HOVER_TWEEN, {BackgroundTransparency = 0.6}):Play()
@@ -2035,7 +2221,7 @@ function UI.toggle(page, name, desc, state, onChange, id)
             toast(name .. ": " .. (state and "ON" or "OFF"), state and "good" or "bad")
         end
     end
-    switch.MouseButton1Click:Connect(function() obj.set(not state) end)
+    switch.Activated:Connect(function() obj.set(not state) end)
 
     if id then
         registry[id] = {
@@ -2069,7 +2255,7 @@ function UI.button(page, name, desc, onRun, buttonText, id)
     run.MouseLeave:Connect(function()
         TweenService:Create(run, HOVER_TWEEN, {BackgroundTransparency = 0}):Play()
     end)
-    run.MouseButton1Click:Connect(onRun)
+    run.Activated:Connect(onRun)
 end
 
 function UI.slider(page, name, minV, maxV, default, decimals, onChange, id)
@@ -2181,6 +2367,40 @@ function UI.slider(page, name, minV, maxV, default, decimals, onChange, id)
         end
     end))
 
+    -- controller: select the slider, then D-Pad left / right changes it (hold to repeat)
+    do
+        local selected, heldDir, token = false, 0, 0
+        local step = math.max((maxV - minV) / 40, 1 / mult)
+        hit.SelectionBehaviorLeft = Enum.SelectionBehavior.Stop
+        hit.SelectionBehaviorRight = Enum.SelectionBehavior.Stop
+        valBox.Selectable = false
+        hit.SelectionGained:Connect(function() selected = true end)
+        hit.SelectionLost:Connect(function() selected, heldDir = false, 0 end)
+        track(UserInputService.InputBegan:Connect(function(input)
+            if not selected then return end
+            local dir = 0
+            if input.KeyCode == Enum.KeyCode.DPadLeft then dir = -1
+            elseif input.KeyCode == Enum.KeyCode.DPadRight then dir = 1 end
+            if dir == 0 then return end
+            heldDir = dir
+            token = token + 1
+            local my = token
+            setValue(value + dir * step)
+            task.spawn(function()
+                task.wait(0.35)
+                while alive and selected and heldDir == dir and token == my do
+                    setValue(value + dir * step)
+                    task.wait(0.06)
+                end
+            end)
+        end))
+        track(UserInputService.InputEnded:Connect(function(input)
+            if input.KeyCode == Enum.KeyCode.DPadLeft or input.KeyCode == Enum.KeyCode.DPadRight then
+                heldDir = 0
+            end
+        end))
+    end
+
     if id then
         registry[id] = {
             get = function() return value end,
@@ -2241,6 +2461,79 @@ function UI.input(page, name, default, onSet, id, placeholder)
     return box
 end
 
+local function keyText(k)
+    return k and k.Name or "None"
+end
+
+-- a row with a key chip: click it, then press a key or controller button (Esc clears)
+function UI.keybind(page, name, desc, onPress, id)
+    local hasDesc = desc ~= nil and desc ~= ""
+    local row = newRow(page, hasDesc and 54 or 42, name .. " " .. (desc or ""))
+    makeLabels(row, name, desc, 130)
+    local bind = {key = nil, action = onPress}
+
+    local chip = Instance.new("TextButton")
+    chip.AnchorPoint = Vector2.new(1, 0.5)
+    chip.Position = UDim2.new(1, -12, 0.5, 0)
+    chip.Size = UDim2.fromOffset(100, 26)
+    chip.BackgroundColor3 = C.bg
+    chip.Text = keyText(nil)
+    chip.TextColor3 = C.sub
+    chip.Font = Enum.Font.GothamMedium
+    chip.TextSize = 12
+    chip.TextTruncate = Enum.TextTruncate.AtEnd
+    chip.AutoButtonColor = false
+    chip.Parent = row
+    Instance.new("UICorner", chip).CornerRadius = UDim.new(0, 6)
+    local st = Instance.new("UIStroke", chip)
+    st.Color = C.stroke
+    st.Thickness = 1
+    addHover(chip, C.bg, C.hover)
+    bind.chip = chip
+
+    chip.Activated:Connect(function()
+        if listening then
+            listening.chip.Text = keyText(listening.key)
+            listening.chip.TextColor3 = C.sub
+        end
+        chip.Text = "press a key"
+        chip.TextColor3 = accent
+        listening = bind
+    end)
+    table.insert(binds, bind)
+
+    if id then
+        registry[id] = {
+            get = function() return bind.key and bind.key.Name or "" end,
+            set = function(v)
+                local ok, k = pcall(function() return Enum.KeyCode[tostring(v)] end)
+                bind.key = (ok and k and k ~= Enum.KeyCode.Unknown) and k or nil
+                chip.Text = keyText(bind.key)
+            end,
+        }
+    end
+    return bind
+end
+
+-- white outline on whatever the controller has selected
+local function skinSelection(root)
+    for _, d in ipairs(root:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("TextBox")) and not d:GetAttribute("KSkin") then
+            d:SetAttribute("KSkin", true)
+            local f = Instance.new("Frame")
+            f.BackgroundTransparency = 1
+            f.BorderSizePixel = 0
+            f.Position = UDim2.fromOffset(-3, -3)
+            f.Size = UDim2.new(1, 6, 1, 6)
+            local st = Instance.new("UIStroke", f)
+            st.Color = Color3.fromRGB(255, 255, 255)
+            st.Thickness = 2
+            Instance.new("UICorner", f).CornerRadius = UDim.new(0, 10)
+            d.SelectionImageObject = f
+        end
+    end
+end
+
 -------------------------------------------------
 -- OPEN / CLOSE / MINIMIZE
 -------------------------------------------------
@@ -2253,12 +2546,19 @@ local function openGui()
     TweenService:Create(winScale, TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
         {Scale = uiScale}):Play()
     TweenService:Create(win, TweenInfo.new(0.25), {GroupTransparency = 0}):Play()
+    if UserInputService.GamepadEnabled and tostring(UserInputService.LastInputType):find("Gamepad") then
+        task.delay(0.08, function()
+            if menuOpen and focusPage then focusPage(activeTab) end
+        end)
+    end
 end
 
 local function closeGui()
     closeToken = closeToken + 1
     local my = closeToken
     menuOpen = false
+    local sel = GuiService.SelectedObject
+    if sel and sel:IsDescendantOf(mainGui) then GuiService.SelectedObject = nil end
     TweenService:Create(winScale, TweenInfo.new(0.18, Enum.EasingStyle.Sine, Enum.EasingDirection.In),
         {Scale = uiScale * 0.92}):Play()
     local t = TweenService:Create(win, TweenInfo.new(0.18), {GroupTransparency = 1})
@@ -2272,8 +2572,8 @@ local function toggleGui()
     if menuOpen then closeGui() else openGui() end
 end
 
-closeBtn.MouseButton1Click:Connect(closeGui)
-minBtn.MouseButton1Click:Connect(function()
+closeBtn.Activated:Connect(closeGui)
+minBtn.Activated:Connect(function()
     minimized = not minimized
     if minimized then
         body.Visible = false
@@ -2319,6 +2619,7 @@ openBtn.Text = "K"
 openBtn.Font = Enum.Font.GothamBold
 openBtn.TextSize = 20
 openBtn.AutoButtonColor = false
+openBtn.Selectable = false
 openBtn.Parent = overlayGui
 Instance.new("UICorner", openBtn).CornerRadius = UDim.new(1, 0)
 paint(openBtn, "TextColor3")
@@ -2352,7 +2653,7 @@ do
             pressed = false
         end
     end))
-    openBtn.MouseButton1Click:Connect(function()
+    openBtn.Activated:Connect(function()
         if moved then moved = false return end
         toggleGui()
     end)
@@ -2370,20 +2671,36 @@ P.settings = createTab("Settings", "Interface and utilities")
 P.cfg = createTab("Configs", "Save and load your settings")
 
 -- BALL
-local statusLabel = UI.info(P.ball, "Ball: searching", 36)
 
 UI.section(P.ball, "Ball TP")
 UI.toggle(P.ball, "Ball TP", "Eases the football into your hand when it is close", BALLTP_ENABLED,
     function(s) BALLTP_ENABLED = s end, "ballTp")
+UI.section(P.ball, "Ball Hitbox")
+UI.toggle(P.ball, "Catch Box", "A bigger catch area: any part of you inside the box pulls the football into your hand", HITBOX_ENABLED,
+    function(s)
+        HITBOX_ENABLED = s
+        if not s then FX.resetHitbox() end
+    end, "hitbox")
+UI.slider(P.ball, "Box Size (studs)", 3, 40, hitboxSize, 0, function(v) hitboxSize = v end, "hitboxSize")
+UI.toggle(P.ball, "Show Box", "Draws the box around the ball", HITBOX_SHOW,
+    function(s) HITBOX_SHOW = s end, "hitboxShow")
+UI.section(P.ball, "Ball Manipulation")
+UI.toggle(P.ball, "Ball Manipulation", "Faster, flatter throws for balls you throw", BALLMOD_ENABLED,
+    function(s) BALLMOD_ENABLED = s end, "ballMod")
+UI.slider(P.ball, "Throw Speed (x)", 1, 3, throwBoost, 1, function(v) throwBoost = v end, "throwBoost")
+UI.slider(P.ball, "Ball Float (%)", 0, 100, ballFloat, 0, function(v) ballFloat = v end, "ballFloat")
+
 -- REACH
 UI.section(P.reach, "Arm Extender")
-UI.toggle(P.reach, "Arm Extender", "Hold click: your hands grow so catches register from farther away", ARM_ENABLED,
+UI.toggle(P.reach, "Arm Extender", "The football is pulled into your hand from up to Max Reach", ARM_ENABLED,
     function(s)
         ARM_ENABLED = s
         if not s then FX.resetArm() end
     end, "arm")
+UI.toggle(P.reach, "Only While Holding Click", "Off: works by itself. On: only while you hold click / R2", ARM_NEED_CLICK,
+    function(s) ARM_NEED_CLICK = s end, "armClick")
 UI.slider(P.reach, "Max Reach (studs)", 2, 60, armReach, 0, function(v) armReach = v end, "armReach")
-UI.info(P.reach, "Your hands are hidden while grown. It works when the game checks your hands touching the ball.", 40)
+UI.info(P.reach, "Works by moving the football to your hand, the same way Ball TP does.", 40)
 
 -- MOVEMENT
 UI.section(P.move, "Speed")
@@ -2414,16 +2731,25 @@ UI.slider(P.move, "Dive Strength (0 - 50)", 0, 50, diveStrength, 0, function(v)
     diveStrength = v
     FX.updateDive()
 end, "diveStrength")
+UI.section(P.move, "Gravity")
+UI.toggle(P.move, "Gravity", "Only you: lower = floaty high jumps, higher = heavy fast falls", GRAVITY_ENABLED,
+    function(s)
+        GRAVITY_ENABLED = s
+        if not s then FX.resetGravity() end
+    end, "gravity")
+UI.slider(P.move, "Gravity (% of normal)", 10, 200, gravityPct, 0, function(v) gravityPct = v end, "gravityPct")
 
 -- AUTO STICKY
 UI.section(P.sticky, "Auto Sticky")
-UI.toggle(P.sticky, "Auto Sticky", "Jump near a player to land on their head", STICKY_ENABLED,
+local stickyToggle = UI.toggle(P.sticky, "Auto Sticky", "Jump near a player to land on their head", STICKY_ENABLED,
     function(s)
         STICKY_ENABLED = s
         FX.stickyOn(s)
     end, "sticky")
 UI.slider(P.sticky, "Pull Strength", 0, 100, stickyPull, 0, function(v) stickyPull = v end, "stickyPull")
 UI.slider(P.sticky, "Stickiness", 0, 100, stickyStickiness, 0, function(v) stickyStickiness = v end, "stickyStick")
+UI.keybind(P.sticky, "Keybind", "Press it to turn Auto Sticky on or off (keyboard or controller button)",
+    function() stickyToggle.set(not STICKY_ENABLED) end, "stickyKey")
 
 -- PULL VECTOR
 UI.section(P.pull, "Vector Pull")
@@ -2454,6 +2780,17 @@ UI.toggle(P.settings, "On-Screen HUD", "Active features list in the corner", HUD
 UI.section(P.settings, "Utility")
 UI.toggle(P.settings, "Anti AFK", "Stops the idle kick", ANTIAFK_ENABLED,
     function(s) ANTIAFK_ENABLED = s end, "antiAfk")
+UI.button(P.settings, "Reset All Settings", "Puts every slider and toggle back to its default", function()
+    for id, v in pairs(defaultsSnapshot) do
+        local r = registry[id]
+        if r then pcall(r.set, v) end
+    end
+    toast("All settings reset", "warn")
+end, "Reset")
+UI.info(P.settings, "Executor support: touch events "
+    .. (type(firetouchinterest) == "function" and "yes" or "NO (Ball TP and Arm Extender need it)")
+    .. "  |  clipboard " .. (type(setclipboard) == "function" and "yes" or "no")
+    .. "  |  saving " .. (type(writefile) == "function" and "yes" or "no"), 52)
 UI.button(P.settings, "FPS Boost", "Lowers graphics quality", fpsBoost, "Boost", "fps")
 UI.button(P.settings, "Rejoin Server", "Teleports you back into this server", function()
     toast("Rejoining", "warn")
@@ -2468,7 +2805,7 @@ UI.button(P.settings, "Rejoin Server", "Teleports you back into this server", fu
         end
     end)
 end, "Rejoin")
-UI.info(P.settings, "Menu: Right Shift or D-Pad Left. The K button on the left also opens it and can be dragged anywhere.", 40)
+UI.info(P.settings, "PC: Right Shift or the K button. Controller: D-Pad Left or Select opens it; stick or D-Pad moves, A presses, D-Pad left/right changes a slider, L1/R1 switch tabs, B closes.", 64)
 
 -------------------------------------------------
 -- UNLOAD
@@ -2480,6 +2817,9 @@ local function unload()
     STICKY_ENABLED = false
     BOOST_ENABLED = false
     BALLTP_ENABLED = false
+    BALLMOD_ENABLED = false
+    HITBOX_ENABLED = false
+    GRAVITY_ENABLED = false
     clickDown = false
     for _, c in ipairs(conns) do
         pcall(function() c:Disconnect() end)
@@ -2488,6 +2828,8 @@ local function unload()
     pcall(FX.resetArm)
     pcall(FX.stickyOn, false)
     pcall(FX.resetBallTp)
+    pcall(FX.resetHitbox)
+    pcall(FX.resetGravity)
     pcall(FX.unhook)
     pcall(FX.resetDive)
     DIVE_ENABLED = false
@@ -2503,6 +2845,15 @@ UI.button(P.settings, "Unload Hub", "Removes the hub completely", unload, "Unloa
 -------------------------------------------------
 -- CONFIGS
 -------------------------------------------------
+registry.ballTpReach = {
+    get = function() return ballTpReach end,
+    set = function(v) v = tonumber(v) if v then ballTpReach = math.clamp(v, 3, 40) end end,
+}
+registry.ballTpStrength = {
+    get = function() return ballTpStrength end,
+    set = function(v) v = tonumber(v) if v then ballTpStrength = math.clamp(v, 1, 100) end end,
+}
+
 local CFG = {}
 do
     local CONFIG_DIR = "KashyyHub"
@@ -2656,6 +3007,24 @@ do
         cfgBox.Text = cfgName
     end, nil, "name")
 
+    -- presets: values only, your toggles stay exactly as they are
+    local PRESETS = {
+        Legit = {ballTpReach = 12, ballTpStrength = 35, hitboxSize = 6, armReach = 10, throwBoost = 1.15,
+            ballFloat = 15, stickyPull = 35, stickyStick = 60, gravityPct = 85},
+        Blatant = {ballTpReach = 40, ballTpStrength = 100, hitboxSize = 20, armReach = 50, throwBoost = 2,
+            ballFloat = 70, stickyPull = 100, stickyStick = 100, gravityPct = 35},
+    }
+    local function applyPreset(name)
+        for id, v in pairs(PRESETS[name]) do
+            local r = registry[id]
+            if r then pcall(r.set, v) end
+        end
+        toast(name .. " preset loaded", "good")
+    end
+    UI.section(P.cfg, "Presets")
+    UI.button(P.cfg, "Legit Preset", "Low, hard-to-notice values (toggles stay as they are)", function() applyPreset("Legit") end, "Load")
+    UI.button(P.cfg, "Blatant Preset", "Maximum-strength values (toggles stay as they are)", function() applyPreset("Blatant") end, "Load")
+
     UI.section(P.cfg, "Actions")
     UI.button(P.cfg, "Save Config", nil, function() saveConfig(cfgName) end, "Save")
     UI.button(P.cfg, "Load Config", nil, function() loadConfig(cfgName) end, "Load")
@@ -2730,19 +3099,22 @@ do
             btn.Parent = row
             Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
             addHover(btn, C.hover, C.off)
-            btn.MouseButton1Click:Connect(function()
+            btn.Activated:Connect(function()
                 cfgName = n
                 cfgBox.Text = n
                 loadConfig(n)
             end)
         end
+        skinSelection(listHolder)
     end
 
     refreshList()
+    skinSelection(win)
     selectTab("Ball")
 
     -- auto-load config on start (runs once everything above exists)
     function CFG.start()
+        for id, r in pairs(registry) do defaultsSnapshot[id] = r.get() end
         local autoName = getAutoload()
         if autoName and loadConfig(autoName, true) then
             cfgName = autoName
@@ -2776,15 +3148,15 @@ task.spawn(function()
             local fpsText = math.floor(HUD.fps + 0.5) .. " fps  |  " .. getPing() .. " ms"
             HUD.stat.Text = fpsText
 
-            local ball = getFootball()
-            local hrp = getHRP()
-            if ball then
-                local dist = hrp and math.floor((ball.Position - hrp.Position).Magnitude) or 0
-                statusLabel.Text = "Ball: " .. ball.Name .. "  -  " .. dist .. " studs"
-                statusLabel.TextColor3 = C.good
-            else
-                statusLabel.Text = "No loose football found"
-                statusLabel.TextColor3 = C.bad
+            local running = {
+                ["Ball"] = BALLTP_ENABLED or HITBOX_ENABLED or BALLMOD_ENABLED,
+                ["Reach"] = ARM_ENABLED,
+                ["Movement"] = SPEED_ENABLED or BOOST_ENABLED or DIVE_ENABLED or GRAVITY_ENABLED,
+                ["Auto Sticky"] = STICKY_ENABLED,
+                ["Pull Vector"] = PULL_ENABLED and (PULL_ALWAYS or PULL_CLICK),
+            }
+            for tabName, t in pairs(tabs) do
+                if t.dot then t.dot.Visible = running[tabName] == true end
             end
 
             if HUD_ENABLED then
@@ -2793,6 +3165,8 @@ task.spawn(function()
                 local function add(t) table.insert(lines, dot .. t) end
                 if STICKY_ENABLED then add("Auto Sticky" .. (FX.stickyLocked() and "  (locked)" or "")) end
                 if BALLTP_ENABLED then add("Ball TP") end
+                if HITBOX_ENABLED then add("Catch Box " .. hitboxSize) end
+                if BALLMOD_ENABLED then add("Ball Manipulation") end
                 if ARM_ENABLED then add("Arm Extender") end
                 if BOOST_ENABLED then add("Boost " .. boostStrength) end
                 if DIVE_ENABLED then add("Dive Boost " .. diveStrength) end
@@ -2800,6 +3174,7 @@ task.spawn(function()
                     add("Vector Pull" .. (PULL_ALWAYS and "  (always)" or ""))
                 end
                 if SPEED_ENABLED then add("Speed " .. loopSpeed) end
+                if GRAVITY_ENABLED then add("Gravity " .. gravityPct .. "%") end
 
                 HUD.sub.Text = fpsText
                 HUD.sub.Visible = SHOW_FPS
@@ -2820,18 +3195,97 @@ end)
 -------------------------------------------------
 -- INPUT
 -------------------------------------------------
-track(UserInputService.InputBegan:Connect(function(input, gp)
-    -- menu key: Right Shift (keyboard) / D-Pad Left (controller)
-    if input.KeyCode == Enum.KeyCode.RightShift or input.KeyCode == Enum.KeyCode.DPadLeft then
-        if not UserInputService:GetFocusedTextBox() then
-            toggleGui()
+-- controller: tab switching and focus
+focusPage = function(name)
+    local t = tabs[name]
+    if not t or not UserInputService.GamepadEnabled then return end
+    for _, d in ipairs(t.page:GetDescendants()) do
+        if d:IsA("GuiButton") and d.Selectable and d.Visible then
+            GuiService.SelectedObject = d
             return
         end
     end
-    if gp then return end
-    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.KeyCode == Enum.KeyCode.ButtonR2 then
-        clickDown = true
+end
+
+local function cycleTab(dir)
+    local idx = 1
+    for i, n in ipairs(tabOrder) do
+        if n == activeTab then idx = i end
     end
+    idx = ((idx - 1 + dir) % #tabOrder) + 1
+    selectTab(tabOrder[idx])
+    focusPage(tabOrder[idx])
+end
+
+local function overOpenBtn()
+    local p = UserInputService:GetMouseLocation()
+    local a, sz = openBtn.AbsolutePosition, openBtn.AbsoluteSize
+    return openBtn.Visible and p.X >= a.X and p.X <= a.X + sz.X and p.Y >= a.Y and p.Y <= a.Y + sz.Y
+end
+
+track(UserInputService.InputBegan:Connect(function(input, gp)
+    local kc = input.KeyCode
+
+    -- rebinding: the next key or controller button becomes the bind (Esc clears it)
+    if listening then
+        local isKey = input.UserInputType == Enum.UserInputType.Keyboard
+            or tostring(input.UserInputType):find("Gamepad")
+        if isKey and kc ~= Enum.KeyCode.Unknown then
+            if kc == Enum.KeyCode.RightShift or kc == Enum.KeyCode.ButtonSelect or kc == Enum.KeyCode.DPadLeft then
+                toast("That button opens the menu", "bad")
+                return
+            end
+            local l = listening
+            listening = nil
+            l.key = (kc ~= Enum.KeyCode.Escape) and kc or nil
+            l.chip.Text = keyText(l.key)
+            l.chip.TextColor3 = C.sub
+        end
+        return
+    end
+
+    if not UserInputService:GetFocusedTextBox() then
+        if kc == Enum.KeyCode.RightShift or kc == Enum.KeyCode.ButtonSelect then
+            toggleGui()
+            return
+        end
+        -- inside the menu the D-Pad moves the selection, so it only opens the menu from the game
+        if kc == Enum.KeyCode.DPadLeft and not menuOpen then
+            openGui()
+            return
+        end
+        if menuOpen and kc == Enum.KeyCode.ButtonB then
+            closeGui()
+            return
+        end
+        if menuOpen and (kc == Enum.KeyCode.ButtonL1 or kc == Enum.KeyCode.ButtonR1) then
+            cycleTab(kc == Enum.KeyCode.ButtonR1 and 1 or -1)
+            return
+        end
+    end
+
+    -- your own keybinds (Auto Sticky on/off)
+    if kc ~= Enum.KeyCode.Unknown and not UserInputService:GetFocusedTextBox() then
+        for _, b in ipairs(binds) do
+            if b.key and kc == b.key then
+                b.action()
+                return
+            end
+        end
+    end
+
+    -- R2 counts even when the game already used it (controller catches are usually bound by the game)
+    if kc == Enum.KeyCode.ButtonR2 and not menuOpen then
+        clickDown = true
+        return
+    end
+    -- left click counts even when the game already used it (catches are usually bound by the game),
+    -- but not when you are pressing the K button
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and not menuOpen and not overOpenBtn() then
+        clickDown = true
+        return
+    end
+    if gp then return end
 end))
 
 track(UserInputService.InputEnded:Connect(function(input)
