@@ -1,7 +1,7 @@
 --[[
     Kashyy Hub - Universe Football
     Menu: Right Shift / K button (PC), D-Pad Left or Select (controller). Fully usable with a controller.
-    No keybinds for features. Configs tab: save / load / delete settings, plus auto-load on start.
+    Every feature toggle has a key chip: click it, press a key or controller button (Esc clears). Configs tab: save / load / delete settings, plus auto-load on start.
     Re-running the script unloads the old copy first, so you never get doubles.
 ]]
 
@@ -580,27 +580,53 @@ end
 
 -------------------------------------------------
 -- LOOP SPEED
+-- WalkSpeed mode: the speed is re-applied the instant the game changes it (and every frame),
+-- so it never flickers back. The game's own speed is remembered and put back when you turn
+-- it off or change mode. CFrame mode: adds movement on top of walking, skipped while seated.
 -------------------------------------------------
-track(RunService.Heartbeat:Connect(guarded("speed", function(dt)
-    if not SPEED_ENABLED then return end
-    local hum = getHumanoid()
-    local hrp = getHRP()
-    if not hum or not hrp then return end
+local speedBase, speedHum, speedConn = nil, nil, nil
 
-    if CFRAME_SPEED then
-        local dir = hum.MoveDirection
-        if dir.Magnitude > 0 then
-            hrp.CFrame = hrp.CFrame + dir * (loopSpeed * dt)
-        end
-    elseif hum.WalkSpeed ~= loopSpeed then
-        hum.WalkSpeed = loopSpeed
+local function applySpeed()
+    if not SPEED_ENABLED or CFRAME_SPEED then return end
+    local hum = getHumanoid()
+    if not hum then return end
+
+    if hum ~= speedHum then
+        -- new character: hook its WalkSpeed so a game-side reset is undone straight away
+        if speedConn then speedConn:Disconnect() speedConn = nil end
+        speedHum, speedBase = hum, nil
+        speedConn = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+            if SPEED_ENABLED and not CFRAME_SPEED and hum.WalkSpeed ~= loopSpeed then
+                hum.WalkSpeed = loopSpeed
+            end
+        end)
+        track(speedConn)
     end
-end)))
+
+    if speedBase == nil and hum.WalkSpeed ~= loopSpeed then speedBase = hum.WalkSpeed end
+    if hum.WalkSpeed ~= loopSpeed then hum.WalkSpeed = loopSpeed end
+end
 
 local function resetSpeed()
+    if speedConn then speedConn:Disconnect() speedConn = nil end
     local hum = getHumanoid()
-    if hum then hum.WalkSpeed = DEFAULT_SPEED end
+    if hum and speedBase then hum.WalkSpeed = speedBase end
+    speedBase, speedHum = nil, nil
 end
+
+track(RunService.Stepped:Connect(guarded("speedA", applySpeed)))
+track(RunService.Heartbeat:Connect(guarded("speedB", applySpeed)))
+track(RunService.RenderStepped:Connect(guarded("speedC", applySpeed)))
+
+track(RunService.Heartbeat:Connect(guarded("speedCf", function(dt)
+    if not (SPEED_ENABLED and CFRAME_SPEED) then return end
+    local hum, hrp = getHumanoid(), getHRP()
+    if not hum or not hrp or hum.Health <= 0 or hum.Sit then return end
+    local dir = hum.MoveDirection
+    if dir.Magnitude > 0.05 then
+        hrp.CFrame = hrp.CFrame + dir * (loopSpeed * math.min(dt, 0.05))
+    end
+end)))
 
 -------------------------------------------------
 -- PULL VECTOR: pulls YOU to the ball
@@ -2173,10 +2199,58 @@ function UI.section(page, text)
     if list then table.insert(list, {frame = f, key = "", header = true}) end
 end
 
+local function keyText(k)
+    return k and k.Name or "None"
+end
+
+-- a key chip on a row: click it, press a key or a controller button (Esc clears). Starts unbound.
+local function addKeyChip(row, id, action, rightOffset)
+    local bind = {key = nil, action = action}
+    local chip = Instance.new("TextButton")
+    chip.AnchorPoint = Vector2.new(1, 0.5)
+    chip.Position = UDim2.new(1, rightOffset, 0.5, 0)
+    chip.Size = UDim2.fromOffset(84, 24)
+    chip.BackgroundColor3 = C.bg
+    chip.Text = keyText(nil)
+    chip.TextColor3 = C.sub
+    chip.Font = Enum.Font.GothamMedium
+    chip.TextSize = 11
+    chip.TextTruncate = Enum.TextTruncate.AtEnd
+    chip.AutoButtonColor = false
+    chip.Parent = row
+    Instance.new("UICorner", chip).CornerRadius = UDim.new(0, 6)
+    local cst = Instance.new("UIStroke", chip)
+    cst.Color = C.stroke
+    cst.Thickness = 1
+    addHover(chip, C.bg, C.hover)
+    bind.chip = chip
+
+    chip.Activated:Connect(function()
+        if listening then
+            listening.chip.Text = keyText(listening.key)
+            listening.chip.TextColor3 = C.sub
+        end
+        chip.Text = "press a key"
+        chip.TextColor3 = accent
+        listening = bind
+    end)
+    table.insert(binds, bind)
+
+    registry[id .. "Key"] = {
+        get = function() return bind.key and bind.key.Name or "" end,
+        set = function(v)
+            local ok, k = pcall(function() return Enum.KeyCode[tostring(v)] end)
+            bind.key = (ok and k and k ~= Enum.KeyCode.Unknown) and k or nil
+            chip.Text = keyText(bind.key)
+        end,
+    }
+end
+
 function UI.toggle(page, name, desc, state, onChange, id)
     local hasDesc = desc ~= nil and desc ~= ""
     local row = newRow(page, hasDesc and 54 or 42, name .. " " .. (desc or ""))
-    makeLabels(row, name, desc, 80)
+    local bindable = id ~= nil
+    makeLabels(row, name, desc, bindable and 164 or 80)
 
     local switch = Instance.new("TextButton")
     switch.AnchorPoint = Vector2.new(1, 0.5)
@@ -2223,6 +2297,11 @@ function UI.toggle(page, name, desc, state, onChange, id)
     end
     switch.Activated:Connect(function() obj.set(not state) end)
 
+    -- key chip: press the key to flip this toggle from anywhere in the game
+    if bindable then
+        addKeyChip(row, id, function() obj.set(not state) end, -64)
+    end
+
     if id then
         registry[id] = {
             get = function() return state end,
@@ -2235,7 +2314,7 @@ end
 function UI.button(page, name, desc, onRun, buttonText, id)
     local hasDesc = desc ~= nil and desc ~= ""
     local row = newRow(page, hasDesc and 54 or 42, name .. " " .. (desc or ""))
-    makeLabels(row, name, desc, 100)
+    makeLabels(row, name, desc, id and 190 or 100)
 
     local run = Instance.new("TextButton")
     run.AnchorPoint = Vector2.new(1, 0.5)
@@ -2256,6 +2335,7 @@ function UI.button(page, name, desc, onRun, buttonText, id)
         TweenService:Create(run, HOVER_TWEEN, {BackgroundTransparency = 0}):Play()
     end)
     run.Activated:Connect(onRun)
+    if id then addKeyChip(row, id, onRun, -92) end
 end
 
 function UI.slider(page, name, minV, maxV, default, decimals, onChange, id)
@@ -2461,60 +2541,6 @@ function UI.input(page, name, default, onSet, id, placeholder)
     return box
 end
 
-local function keyText(k)
-    return k and k.Name or "None"
-end
-
--- a row with a key chip: click it, then press a key or controller button (Esc clears)
-function UI.keybind(page, name, desc, onPress, id)
-    local hasDesc = desc ~= nil and desc ~= ""
-    local row = newRow(page, hasDesc and 54 or 42, name .. " " .. (desc or ""))
-    makeLabels(row, name, desc, 130)
-    local bind = {key = nil, action = onPress}
-
-    local chip = Instance.new("TextButton")
-    chip.AnchorPoint = Vector2.new(1, 0.5)
-    chip.Position = UDim2.new(1, -12, 0.5, 0)
-    chip.Size = UDim2.fromOffset(100, 26)
-    chip.BackgroundColor3 = C.bg
-    chip.Text = keyText(nil)
-    chip.TextColor3 = C.sub
-    chip.Font = Enum.Font.GothamMedium
-    chip.TextSize = 12
-    chip.TextTruncate = Enum.TextTruncate.AtEnd
-    chip.AutoButtonColor = false
-    chip.Parent = row
-    Instance.new("UICorner", chip).CornerRadius = UDim.new(0, 6)
-    local st = Instance.new("UIStroke", chip)
-    st.Color = C.stroke
-    st.Thickness = 1
-    addHover(chip, C.bg, C.hover)
-    bind.chip = chip
-
-    chip.Activated:Connect(function()
-        if listening then
-            listening.chip.Text = keyText(listening.key)
-            listening.chip.TextColor3 = C.sub
-        end
-        chip.Text = "press a key"
-        chip.TextColor3 = accent
-        listening = bind
-    end)
-    table.insert(binds, bind)
-
-    if id then
-        registry[id] = {
-            get = function() return bind.key and bind.key.Name or "" end,
-            set = function(v)
-                local ok, k = pcall(function() return Enum.KeyCode[tostring(v)] end)
-                bind.key = (ok and k and k ~= Enum.KeyCode.Unknown) and k or nil
-                chip.Text = keyText(bind.key)
-            end,
-        }
-    end
-    return bind
-end
-
 -- white outline on whatever the controller has selected
 local function skinSelection(root)
     for _, d in ipairs(root:GetDescendants()) do
@@ -2714,7 +2740,7 @@ UI.toggle(P.move, "CFrame Speed Mode", "Moves you with CFrame instead of WalkSpe
         CFRAME_SPEED = s
         resetSpeed()
     end, "cframeSpeed")
-UI.slider(P.move, "Speed", 1, 200, loopSpeed, 0, function(v) loopSpeed = v end, "speedValue")
+UI.slider(P.move, "Speed", 1, 500, loopSpeed, 0, function(v) loopSpeed = v end, "speedValue")
 UI.section(P.move, "Launch")
 UI.toggle(P.move, "Boost (Head Launch)", "Launches you up when airborne on a player's head", BOOST_ENABLED,
     function(s)
@@ -2741,15 +2767,13 @@ UI.slider(P.move, "Gravity (% of normal)", 10, 200, gravityPct, 0, function(v) g
 
 -- AUTO STICKY
 UI.section(P.sticky, "Auto Sticky")
-local stickyToggle = UI.toggle(P.sticky, "Auto Sticky", "Jump near a player to land on their head", STICKY_ENABLED,
+UI.toggle(P.sticky, "Auto Sticky", "Jump near a player to land on their head", STICKY_ENABLED,
     function(s)
         STICKY_ENABLED = s
         FX.stickyOn(s)
     end, "sticky")
 UI.slider(P.sticky, "Pull Strength", 0, 100, stickyPull, 0, function(v) stickyPull = v end, "stickyPull")
 UI.slider(P.sticky, "Stickiness", 0, 100, stickyStickiness, 0, function(v) stickyStickiness = v end, "stickyStick")
-UI.keybind(P.sticky, "Keybind", "Press it to turn Auto Sticky on or off (keyboard or controller button)",
-    function() stickyToggle.set(not STICKY_ENABLED) end, "stickyKey")
 
 -- PULL VECTOR
 UI.section(P.pull, "Vector Pull")
@@ -2786,7 +2810,7 @@ UI.button(P.settings, "Reset All Settings", "Puts every slider and toggle back t
         if r then pcall(r.set, v) end
     end
     toast("All settings reset", "warn")
-end, "Reset")
+end, "Reset", "resetAll")
 UI.info(P.settings, "Executor support: touch events "
     .. (type(firetouchinterest) == "function" and "yes" or "NO (Ball TP and Arm Extender need it)")
     .. "  |  clipboard " .. (type(setclipboard) == "function" and "yes" or "no")
@@ -2804,8 +2828,8 @@ UI.button(P.settings, "Rejoin Server", "Teleports you back into this server", fu
             TS:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
         end
     end)
-end, "Rejoin")
-UI.info(P.settings, "PC: Right Shift or the K button. Controller: D-Pad Left or Select opens it; stick or D-Pad moves, A presses, D-Pad left/right changes a slider, L1/R1 switch tabs, B closes.", 64)
+end, "Rejoin", "rejoin")
+UI.info(P.settings, "PC: Right Shift or the K button; click the key chip on a toggle to bind it (Esc clears). Controller: D-Pad Left or Select opens it; stick or D-Pad moves, A presses, D-Pad left/right changes a slider, L1/R1 switch tabs, B closes.", 76)
 
 -------------------------------------------------
 -- UNLOAD
